@@ -14,6 +14,7 @@ from config import Config
 from dashboard import DashboardProvider
 from game_stream import GameStreamer, SCREEN_H, SCREEN_W
 from memory import DATA_DIR
+from reminders import parse_reminder, reminder_reply, render_reminder_label
 from vad import EnergyVAD
 from wake import WAKE_MAGIC, valid_wake_packet
 
@@ -72,6 +73,9 @@ class RobotSession:
         self._turn_task: Optional[asyncio.Task] = None
         self._wake_task: Optional[asyncio.Task] = None
         self._wake_supported = False
+        self._reminders_supported = False
+        self._reminder_id = 0
+        self._reminder_result: asyncio.Future | None = None
         self._hands_free = False
         self._listen_deadline = 0.0
         self._send_lock = asyncio.Lock()
@@ -196,6 +200,33 @@ class RobotSession:
                 pass
         self._turn_task = None
 
+    async def handle_reminder(self, text: str) -> str | None:
+        now = self.dashboard.local_now()
+        command = parse_reminder(text, now)
+        if not isinstance(command, dict):
+            return command
+        if not self._reminders_supported:
+            return "请先把机器人更新到支持本机计时和提醒的版本。"
+        label = ""
+        if command["action"] == "add" and command.get("label"):
+            label = await asyncio.to_thread(render_reminder_label, command["label"])
+        self._reminder_id += 1
+        result = asyncio.get_running_loop().create_future()
+        self._reminder_result = result
+        try:
+            await self.send_json({
+                "type": "reminder_command", "id": self._reminder_id,
+                "now": int(now.timestamp() * 1000), "label_tile": label, **command,
+            })
+            async with asyncio.timeout(5):
+                return reminder_reply(command, await result, now)
+        except TimeoutError:
+            return reminder_reply(command, {}, now)
+        finally:
+            if not result.done():
+                result.cancel()
+            self._reminder_result = None
+
     async def _run_turn(self, utterance_pcm: bytes) -> None:
         remaining = 30 * 32000
         initial_location = self.dashboard.location.current
@@ -211,7 +242,7 @@ class RobotSession:
         try:
             async with asyncio.timeout(65):
                 await self.backend.handle_utterance(
-                    utterance_pcm[:15 * 32000], self.send_state, send_limited_audio
+                    utterance_pcm[:15 * 32000], self.send_state, send_limited_audio, self.handle_reminder
                 )
             await self.send_json({"type": "audio_end"})
             if self.dashboard.location.current != initial_location:
@@ -291,6 +322,7 @@ class RobotSession:
             return
         if mtype == "hello":
             self._wake_supported = ev.get("wake_supported") is True
+            self._reminders_supported = ev.get("reminders_supported") is True
             remote_ip = self.ws.remote_address[0] if self.ws.remote_address else ""
             peer_ip = remote_ip
             device = str(ev.get("device") or "gs705b")[:64]
@@ -298,7 +330,17 @@ class RobotSession:
             if peer_ip:
                 _save_robot_info(device, peer_ip, "ws_hello")
             await self.send_state("idle", "")
+            if self._reminders_supported:
+                await self.send_json({"type": "reminder_clock", "now": int(self.dashboard.local_now().timestamp() * 1000)})
             self.start_dashboard_loop()
+        elif mtype == "reminder_result":
+            result = self._reminder_result
+            if result and not result.done() and type(ev.get("id")) is int and ev["id"] == self._reminder_id:
+                status, count, seconds = ev.get("status"), ev.get("count", 0), ev.get("seconds", 0)
+                if (status in ("ok", "missing", "ambiguous", "full", "unavailable")
+                    and type(count) is int and 0 <= count <= 20
+                    and type(seconds) is int and 0 <= seconds <= 7 * 86400):
+                    result.set_result({"status": status, "count": count, "seconds": seconds})
         elif mtype == "start_listening":
             self._hands_free = self.cfg.voice_wake and self._wake_supported and ev.get("via_wake") is True
             self._dashboard_notice = ""

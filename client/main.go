@@ -64,6 +64,8 @@ type App struct {
 	faceContext     expression
 	faceRequested   bool
 	demoStarted     time.Time
+	reminders       *reminderStore
+	reminderCh      chan []byte
 
 	playCh    chan playChunk
 	captureCh chan []byte
@@ -86,6 +88,7 @@ func NewApp(serverURL string) *App {
 		playCh:     make(chan playChunk, 1024),
 		captureCh:  make(chan []byte, 32),
 		wakeCh:     make(chan []byte, 1),
+		reminderCh: make(chan []byte, 1),
 		inputCh:    make(chan InputEvent, 8),
 		frameCh:    make(chan []byte, 2),
 	}
@@ -119,6 +122,7 @@ func (a *App) getUIState() UIState {
 		WakeAvailable: a.wakeAvailable,
 		WakeMuted:     a.wakeMuted,
 		WakePaused:    now.Before(a.wakePausedUntil),
+		Reminders:     a.reminders.summary(),
 	}
 }
 
@@ -297,7 +301,23 @@ func (a *App) runPlaybackLoop(pcmOut *ALSAPCM) {
 		return true
 	}
 
-	for chunk := range a.playCh {
+	for {
+		var chunk playChunk
+		select {
+		case tone := <-a.reminderCh:
+			if a.reminders.summary().Due == 0 {
+				continue
+			}
+			a.mu.Lock()
+			gen := a.playCancel
+			a.mu.Unlock()
+			if playPCM(tone, gen) && !playingTurn {
+				_ = pcmOut.Drain()
+				_ = pcmOut.Prepare()
+			}
+			continue
+		case chunk = <-a.playCh:
+		}
 		a.mu.Lock()
 		curGen := a.playCancel
 		a.mu.Unlock()
@@ -362,7 +382,7 @@ func (a *App) runPlaybackLoop(pcmOut *ALSAPCM) {
 
 func (a *App) wakeActive(now time.Time) bool {
 	_, _, demo := demoFrame(now.Sub(a.demoStarted))
-	return a.connected && a.mode == "idle" && !demo && a.wakeAvailable && !a.wakeMuted &&
+	return a.connected && a.mode == "idle" && !demo && a.reminders.summary().Due == 0 && a.wakeAvailable && !a.wakeMuted &&
 		!now.Before(a.wakePausedUntil) && !now.Before(a.wakeQuietUntil)
 }
 
@@ -425,7 +445,7 @@ func (a *App) runCaptureLoop(pcmIn *ALSAPCM) {
 
 		now := time.Now()
 		a.mu.Lock()
-		listening := a.connected && a.mode == "listening" && !now.Before(a.wakeQuietUntil)
+		listening := a.connected && a.mode == "listening" && !now.Before(a.wakeQuietUntil) && a.reminders.summary().Due == 0
 		probe := a.wakeActive(now) && !now.Before(nextProbe)
 		a.mu.Unlock()
 
@@ -492,7 +512,7 @@ func (a *App) runUplinkLoop() {
 		}
 		a.mu.Lock()
 		now := time.Now()
-		allowed := a.connected && a.mode == "listening" && !now.Before(a.wakeQuietUntil)
+		allowed := a.connected && a.mode == "listening" && !now.Before(a.wakeQuietUntil) && a.reminders.summary().Due == 0
 		if candidate {
 			allowed = a.wakeActive(now)
 		}
@@ -509,6 +529,16 @@ func (a *App) runUplinkLoop() {
 func (a *App) runInputHandler(pcmOut *ALSAPCM) {
 	for ev := range a.inputCh {
 		fmt.Printf("[INPUT] %s (x=%d y=%d)\n", ev.Source, ev.X, ev.Y)
+
+		if ev.Source == "touch" || ev.Source == "record" || ev.Source == "power" {
+			dismissed, err := a.reminders.dismiss()
+			if err != nil {
+				fmt.Printf("[REMINDER] Could not dismiss: %v\n", err)
+			}
+			if dismissed {
+				continue
+			}
+		}
 
 		if ev.Source == "vol_up" {
 			a.adjustVolume(4)
@@ -665,7 +695,7 @@ func (a *App) runWSLoop(pcmOut *ALSAPCM) {
 		a.changeExpression(neutral, time.Now())
 		a.mu.Unlock()
 
-		a.sendJSON(map[string]any{"type": "hello", "device": "gs705b", "ip": localIP, "wake_supported": true})
+		a.sendJSON(map[string]any{"type": "hello", "device": "gs705b", "ip": localIP, "wake_supported": true, "reminders_supported": a.reminders != nil})
 
 		for {
 			op, payload, err := ws.ReadMessage()
@@ -716,6 +746,16 @@ func (a *App) runWSLoop(pcmOut *ALSAPCM) {
 						_ = pcmOut.Prepare()
 					}
 					a.applyState(msg.State, msg.Text)
+				case "reminder_clock", "reminder_command":
+					var command reminderCommand
+					if err := json.Unmarshal(payload, &command); err != nil {
+						continue
+					}
+					if msg.Type == "reminder_command" && command.ID > 0 {
+						a.sendJSON(a.reminders.apply(command))
+					} else if msg.Type == "reminder_clock" && a.reminders != nil {
+						a.reminders.syncClock(command.Now)
+					}
 				case "wake_detected":
 					a.acceptWake()
 				case "wake_paused":
@@ -876,6 +916,12 @@ func main() {
 
 	app := NewApp(*serverURL)
 	app.cloud = cloud
+	app.reminders, err = openReminderStore(filepath.Join(filepath.Dir(*configPath), "gs705b-reminders.json"))
+	if err != nil {
+		fmt.Printf("[REMINDER] Could not load reminder storage: %v\n", err)
+	} else {
+		go app.runReminders()
+	}
 	app.wakeMuteFile = filepath.Join(filepath.Dir(*configPath), "gs705b-wake-disabled")
 	_, wakeMuteError := os.Stat(app.wakeMuteFile)
 	app.wakeMuted = wakeMuteError == nil

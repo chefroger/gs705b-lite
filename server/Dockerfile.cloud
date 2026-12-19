@@ -16,7 +16,7 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends fonts-noto-cjk \
     && rm -rf /var/lib/apt/lists/*
 
-COPY main.py config.py cloud_limits.py cloud_relay.py dashboard.py location.py game_stream.py memory.py vad.py wake.py audio_utils.py ./
+COPY main.py config.py cloud_limits.py cloud_relay.py dashboard.py location.py game_stream.py memory.py vad.py wake.py reminders.py audio_utils.py ./
 COPY backends/__init__.py backends/base.py backends/deepseek_backend.py backends/deepseek_search.py ./backends/
 USER 10001:10001
 EXPOSE 8765/tcp

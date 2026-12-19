@@ -478,8 +478,13 @@ func (fb *Framebuffer) renderIdleDashboard(st UIState, t float64) {
 	if usageText == "" {
 		usageText = "LOADING USAGE..."
 	}
-	if len(usageText) > 54 {
-		usageText = usageText[:54]
+	usageWidth := 54
+	if st.Reminders.Pending > 0 {
+		usageWidth = 35
+		fb.DrawTextLeft(reminderCountdown(st.Reminders), 529, 362, 2, 0x75d9ff)
+	}
+	if len(usageText) > usageWidth {
+		usageText = usageText[:usageWidth]
 	}
 	fb.DrawTextLeft(usageText, 92, 362, 2, rgb565(226, 232, 240))
 
@@ -524,6 +529,7 @@ type UIState struct {
 	IdleResting           bool
 	Demo                  bool
 	DemoIndex             int
+	Reminders             reminderSummary
 }
 
 func ReadBatteryInfo() (int, bool) {
@@ -575,6 +581,19 @@ func (fb *Framebuffer) drawFace(st UIState, t float64) {
 	}
 	fb.DrawTextLeft(batText, fbW-110, 22, 3, batColor)
 
+	if st.Reminders.Due > 0 {
+		st.Demo = false
+		st.Expression, st.PreviousExpression = surprised, attentive
+		st.ExpressionAge = math.Mod(t, 2.5)
+		fb.drawRobotFace(st, t)
+		fb.drawReminderLabel(st.Reminders)
+		if st.Reminders.Due > 1 {
+			fb.DrawTextLeft(fmt.Sprintf("%d DUE", st.Reminders.Due), 38, 422, 2, 0xf9c883)
+		}
+		fb.FillRoundRect(240, 404, 320, 52, 26, 0x25405a)
+		fb.DrawTextCentered("TAP TO DISMISS", 430, 3, 0xffffff)
+		return
+	}
 	if st.Mode == "idle" && !st.Demo {
 		fb.renderIdleDashboard(st, t)
 		return
@@ -601,6 +620,9 @@ func (fb *Framebuffer) drawFace(st UIState, t float64) {
 	if st.Mode == "disconnected" && !st.Demo {
 		fb.FillRoundRect(190, 404, 420, 52, 26, pillColor)
 		fb.DrawTextCentered(hint, 430, 2, rgb565(226, 232, 240))
+		if st.Reminders.Pending > 0 {
+			fb.DrawTextCentered(reminderCountdown(st.Reminders), 394, 2, 0x75d9ff)
+		}
 		return
 	}
 	fb.FillRoundRect(240, 404, 320, 52, 26, pillColor)
@@ -709,7 +731,7 @@ func RunUILoop(getState func() UIState, frameCh <-chan []byte) {
 			}
 		drawNow:
 			st := getState()
-			if st.Mode == "game" && len(jpg) > 0 {
+			if st.Mode == "game" && st.Reminders.Due == 0 && len(jpg) > 0 {
 				if fb.RenderJPEG(jpg) {
 					gotGameFrame = true
 				}
@@ -720,7 +742,7 @@ func RunUILoop(getState func() UIState, frameCh <-chan []byte) {
 				lastBat = time.Now()
 			}
 			st := getState()
-			if st.Mode == "game" {
+			if st.Mode == "game" && st.Reminders.Due == 0 {
 				if !gotGameFrame {
 					fb.RenderGameLoading(time.Since(start).Seconds())
 				}

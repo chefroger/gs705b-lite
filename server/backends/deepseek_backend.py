@@ -15,7 +15,7 @@ from config import Config
 from dashboard import DashboardProvider
 from memory import MemoryStore
 from wake import matches_wake_phrase
-from .base import SendAudioFn, SendStateFn, VoiceBackend
+from .base import LocalCommandFn, SendAudioFn, SendStateFn, VoiceBackend
 from .deepseek_search import lookup_tools, verified_summary
 
 logger = logging.getLogger("backend.deepseek")
@@ -209,12 +209,17 @@ class DeepSeekVoiceBackend(VoiceBackend):
         pcm_16k_mono: bytes,
         send_state: SendStateFn,
         send_audio: SendAudioFn,
+        local_command: LocalCommandFn | None = None,
     ) -> None:
         await send_state("thinking", "正在识别...")
         user_text = (await self._transcribe(pcm_16k_mono))[:800]
         logger.info("ASR: %s", user_text)
         if not user_text:
             await send_state("listening", "")
+            return
+
+        if local_command is not None and (reply := await local_command(user_text)) is not None:
+            await self._speak_reply(reply, send_state, send_audio)
             return
 
         if (reply := await self.dashboard.local_reply(user_text)) is not None:
