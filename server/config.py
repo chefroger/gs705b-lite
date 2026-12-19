@@ -17,13 +17,11 @@ class Config:
     # DeepSeek
     deepseek_api_key: str = os.getenv("DEEPSEEK_API_KEY", "").strip()
     deepseek_base_url: str = os.getenv("DEEPSEEK_BASE_URL", "https://api.deepseek.com/v1").rstrip("/")
-    deepseek_model: str = os.getenv("DEEPSEEK_MODEL", "deepseek-chat").strip()
+    deepseek_model: str = os.getenv("DEEPSEEK_MODEL", "deepseek-flash").strip()
 
-    # ASR provider: local (sherpa-onnx SenseVoiceSmall INT8) | siliconflow
-    asr_provider: str = os.getenv("ASR_PROVIDER", "local").strip().lower()
-    local_asr_threads: int = int(os.getenv("LOCAL_ASR_THREADS", "4"))
+    asr_provider: str = os.getenv("ASR_PROVIDER", "siliconflow").strip().lower()
 
-    # SiliconFlow ASR (fallback when ASR_PROVIDER=siliconflow)
+    # SiliconFlow ASR
     siliconflow_api_key: str = os.getenv("SILICONFLOW_API_KEY", "").strip()
     siliconflow_asr_url: str = os.getenv(
         "SILICONFLOW_ASR_URL", "https://api.siliconflow.cn/v1/audio/transcriptions"
@@ -35,11 +33,6 @@ class Config:
     # Edge-TTS
     tts_voice: str = os.getenv("TTS_VOICE", "zh-CN-YunxiNeural").strip()
     tts_rate: str = os.getenv("TTS_RATE", "+5%").strip()
-
-    # OpenAI Realtime
-    openai_api_key: str = os.getenv("OPENAI_API_KEY", "").strip()
-    openai_realtime_model: str = os.getenv("OPENAI_REALTIME_MODEL", "gpt-realtime-mini").strip()
-    openai_realtime_voice: str = os.getenv("OPENAI_REALTIME_VOICE", "alloy").strip()
 
     # Proxy
     https_proxy: str = os.getenv("HTTPS_PROXY", "").strip()

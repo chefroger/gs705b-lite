@@ -1,5 +1,4 @@
 import asyncio
-import json
 import logging
 import os
 import platform
@@ -8,18 +7,14 @@ import shutil
 import subprocess
 import time
 from datetime import datetime, timezone
-from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
 import httpx
 
-from memory import DATA_DIR, MEMORIES_FILE, MemoryStore
-
 logger = logging.getLogger("gs705b.dashboard")
 
 WEEKDAYS_EN = ("MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN")
-EXTRA_USAGE_FILE = DATA_DIR / "extra_usage.json"
 
 # Common Chinese cities -> uppercase ASCII label for the robot's bitmap screen
 CN_CITY_MAP: dict[str, str] = {
@@ -89,38 +84,8 @@ CN_CITY_MAP: dict[str, str] = {
     "威海": "WEIHAI",
 }
 
-_LOC_RE = re.compile(
-    r"(?:住在|居住在|所在(?:城市|位置|地)(?:是|为)?|位于|在)([\u4e00-\u9fa5A-Za-z]{2,12}?)(?:市|区|县|省|[，。,\s]|$)"
-)
-
 _IS_LINUX = platform.system() == "Linux"
 _PREV_PROC_CPU: tuple[int, int] | None = None
-
-
-def extract_city_from_memory(memory: MemoryStore) -> tuple[str, str]:
-    """Extract (query_city, ascii_label) from env WEATHER_CITY or user long-term memory."""
-    env_city = os.getenv("WEATHER_CITY", "").strip()
-    if env_city:
-        ascii_label = CN_CITY_MAP.get(env_city.rstrip("市"), env_city.upper())
-        return env_city, ascii_label
-
-    facts_raw = memory._load_json(MEMORIES_FILE, [])
-    facts = [str(item.get("fact", "")) for item in reversed(facts_raw) if item.get("fact")]
-
-    for fact in facts:
-        for cn_name, en_name in CN_CITY_MAP.items():
-            if cn_name in fact:
-                return cn_name, en_name
-
-    for fact in facts:
-        m = _LOC_RE.search(fact)
-        if m:
-            candidate = m.group(1).strip()
-            if candidate and candidate not in ("家里", "公司", "中国", "国内", "国外", "本地"):
-                en = CN_CITY_MAP.get(candidate, candidate.upper() if candidate.isascii() else "")
-                return candidate, en
-
-    return "", ""
 
 
 def _read_cpu_percent_sync() -> int:
@@ -238,49 +203,21 @@ def _classify_weather(desc: str, code: str) -> tuple[str, str]:
     return (desc.upper()[:14] or "CLEAR"), "partly"
 
 
-def _load_extra_usage() -> list[str]:
-    """
-    Optional external usage snippets written by host scripts (e.g. agy usage / CodexBar)
-    into server/data/extra_usage.json as {"items": ["AGY 85%", "CODEX 70%"]}.
-    """
-    try:
-        if not EXTRA_USAGE_FILE.exists():
-            return []
-        data = json.loads(EXTRA_USAGE_FILE.read_text(encoding="utf-8"))
-        items = data.get("items", []) if isinstance(data, dict) else []
-        return [str(x).strip().upper() for x in items if str(x).strip()][:3]
-    except Exception:
-        return []
-
-
 class DashboardProvider:
-    """Provides live server clock, CPU/MEM/DISK stats, memory-driven weather, and AI usage."""
+    """Provides live server clock, CPU/MEM/DISK stats, cached weather."""
 
-    def __init__(
-        self,
-        memory: MemoryStore,
-        weather_ttl: float = 900.0,
-        usage_ttl: float = 600.0,
-        include_usage: bool = True,
-    ):
-        self.memory = memory
+    def __init__(self, weather_ttl: float = 1800.0):
         self.weather_ttl = weather_ttl
-        self.usage_ttl = usage_ttl
-        self.include_usage = include_usage
         self._cached_city = ""
         self._cached_weather: dict[str, str] = {
             "city": "",
             "temp": "--",
             "range": "",
-            "cond": "SAY YOUR CITY",
+            "cond": "SET WEATHER CITY",
             "icon": "unknown",
         }
         self._weather_ts = 0.0
         self._fetching_weather = False
-
-        self._cached_usage = ""
-        self._usage_ts = 0.0
-        self._fetching_usage = False
 
     async def _refresh_weather(self, query_city: str, ascii_label: str) -> None:
         if self._fetching_weather:
@@ -339,83 +276,6 @@ class DashboardProvider:
         finally:
             self._fetching_weather = False
 
-    async def _refresh_usage(self) -> None:
-        if self._fetching_usage:
-            return
-        self._fetching_usage = True
-        try:
-            parts: list[str] = []
-            proxy = os.getenv("HTTPS_PROXY", "").strip() or None
-
-            # 1) DeepSeek official balance API
-            ds_key = os.getenv("DEEPSEEK_API_KEY", "").strip()
-            if ds_key:
-                try:
-                    async with httpx.AsyncClient(timeout=8.0) as client:
-                        resp = await client.get(
-                            "https://api.deepseek.com/user/balance",
-                            headers={"Authorization": f"Bearer {ds_key}"},
-                        )
-                        if resp.status_code == 200:
-                            infos = resp.json().get("balance_infos") or []
-                            if infos:
-                                bal = infos[0].get("total_balance", "?")
-                                cur = str(infos[0].get("currency", "CNY")).upper()
-                                parts.append(f"DS {bal} {cur}")
-                except Exception as e:
-                    logger.debug("DeepSeek balance check skipped: %s", e)
-
-            # 2) SiliconFlow official user info / balance API
-            sf_key = os.getenv("SILICONFLOW_API_KEY", "").strip()
-            if sf_key:
-                try:
-                    async with httpx.AsyncClient(timeout=8.0) as client:
-                        resp = await client.get(
-                            "https://api.siliconflow.cn/v1/user/info",
-                            headers={"Authorization": f"Bearer {sf_key}"},
-                        )
-                        if resp.status_code == 200:
-                            d = resp.json().get("data") or {}
-                            bal = d.get("totalBalance") or d.get("balance")
-                            if bal is not None:
-                                parts.append(f"SF {bal}")
-                except Exception as e:
-                    logger.debug("SiliconFlow balance check skipped: %s", e)
-
-            # 3) OpenAI official Organization Costs API (requires OPENAI_ADMIN_KEY)
-            oai_admin = os.getenv("OPENAI_ADMIN_KEY", "").strip()
-            if oai_admin:
-                try:
-                    now_utc = datetime.now(timezone.utc)
-                    month_start = int(
-                        now_utc.replace(day=1, hour=0, minute=0, second=0, microsecond=0).timestamp()
-                    )
-                    async with httpx.AsyncClient(timeout=10.0, proxy=proxy) as client:
-                        resp = await client.get(
-                            "https://api.openai.com/v1/organization/costs",
-                            params={"start_time": month_start, "limit": 31},
-                            headers={"Authorization": f"Bearer {oai_admin}"},
-                        )
-                        if resp.status_code == 200:
-                            total_usd = 0.0
-                            for bucket in resp.json().get("data") or []:
-                                for r in bucket.get("results") or []:
-                                    val = (r.get("amount") or {}).get("value", 0)
-                                    try:
-                                        total_usd += float(val)
-                                    except (TypeError, ValueError):
-                                        pass
-                            parts.append(f"OAI ${total_usd:.2f}")
-                except Exception as e:
-                    logger.debug("OpenAI costs check skipped: %s", e)
-
-            self._cached_usage = "   ".join(parts)
-            self._usage_ts = time.monotonic()
-            if self._cached_usage:
-                logger.info("Dashboard AI usage updated: %s", self._cached_usage)
-        finally:
-            self._fetching_usage = False
-
     async def get_snapshot(self) -> dict[str, Any]:
         now = datetime.now()
         cpu, mem, disk = await asyncio.gather(
@@ -424,14 +284,17 @@ class DashboardProvider:
             asyncio.to_thread(_read_disk_percent_sync),
         )
 
-        query_city, ascii_label = extract_city_from_memory(self.memory)
+        query_city = os.getenv("WEATHER_CITY", "").strip()
+        ascii_label = CN_CITY_MAP.get(query_city.rstrip("市"), query_city.upper())
+        if not ascii_label.isascii():
+            ascii_label = "LOCAL"
         if not query_city:
             self._cached_city = ""
             self._cached_weather = {
                 "city": "",
                 "temp": "--",
                 "range": "",
-                "cond": "SAY YOUR CITY",
+                "cond": "SET WEATHER CITY",
                 "icon": "unknown",
             }
         else:
@@ -452,12 +315,6 @@ class DashboardProvider:
                 self._weather_ts = now_mono
                 asyncio.create_task(self._refresh_weather(query_city, ascii_label))
 
-        usage_line = ""
-        if self.include_usage:
-            if (time.monotonic() - self._usage_ts) >= self.usage_ttl or self._usage_ts == 0.0:
-                asyncio.create_task(self._refresh_usage())
-            usage_line = "   ".join(filter(None, [self._cached_usage, *_load_extra_usage()]))
-
         return {
             "type": "dashboard",
             "time": now.strftime("%H:%M"),
@@ -471,5 +328,4 @@ class DashboardProvider:
             "cpu": cpu,
             "mem": mem,
             "disk": disk,
-            "usage": usage_line,
         }

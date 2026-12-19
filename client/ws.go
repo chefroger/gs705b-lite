@@ -23,6 +23,8 @@ const (
 	wsOpClose  = 8
 	wsOpPing   = 9
 	wsOpPong   = 10
+
+	maxWSMessageBytes = 512 * 1024
 )
 
 type WSConn struct {
@@ -216,8 +218,8 @@ func (c *WSConn) ReadMessage() (byte, []byte, error) {
 			}
 		}
 
-		if length > 16*1024*1024 {
-			return 0, nil, errors.New("ws frame too large")
+		if err := validateIncomingFrameSize(op, fin, len(msgBuf), length); err != nil {
+			return 0, nil, err
 		}
 		payload := make([]byte, length)
 		if length > 0 {
@@ -249,4 +251,21 @@ func (c *WSConn) ReadMessage() (byte, []byte, error) {
 			return msgOp, msgBuf, nil
 		}
 	}
+}
+
+// Check declared lengths before allocating memory for a frame.
+func validateIncomingFrameSize(op byte, fin bool, buffered int, length uint64) error {
+	switch op {
+	case wsOpClose, wsOpPing, wsOpPong:
+		if !fin || length > 125 {
+			return errors.New("invalid ws control frame size")
+		}
+	case 0, wsOpText, wsOpBinary:
+		if buffered > maxWSMessageBytes || length > uint64(maxWSMessageBytes-buffered) {
+			return errors.New("ws message too large")
+		}
+	default:
+		return errors.New("unsupported ws frame opcode")
+	}
+	return nil
 }

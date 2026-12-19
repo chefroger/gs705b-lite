@@ -6,6 +6,8 @@
 /client/.gs705b-ai-cloud.*
 .env
 .env.*
+!.env.example
+!/config/*.example
 *.pem
 *.key
 *.seed

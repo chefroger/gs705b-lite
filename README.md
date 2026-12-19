@@ -2,6 +2,10 @@
 
 智伴 1X（GS705B）的云端语音中转与 ARMv7 机器人客户端。机器人通过加密 WebSocket 连到自己的服务器。语音链路使用硅基流动识别、DeepSeek 对话和 Edge TTS 播报。新闻与资料查询会先播放等待提示，然后通过 DeepSeek 内置工具交叉校验来源。待机显示时钟与天气，背单词可选启用。客户端支持签名 OTA 和启动失败回退。
 
+## 适用范围
+
+每套部署面向一台机器人。服务端使用一个配对令牌，所有连接共用对话历史、词汇进度和额度。允许两条语音连接是为了给重连留余量。两台机器人需要各自独立的对话和进度时，请分别部署并使用独立数据目录、配对令牌和端口。
+
 ## 准备服务器
 
 准备 Linux、Docker Engine、Docker Compose v2、OpenSSL 和 Python 3。安全组放行配置的入站 TCP 端口（默认 `8765`）。语音与 OTA 共用该端口。服务器需要通过出站 HTTPS 访问语音、天气与搜索服务。
@@ -22,7 +26,7 @@ sudo docker compose -f server/compose.cloud.yml ps
 sudo docker compose -f server/compose.cloud.yml logs --tail=80 relay
 ```
 
-脚本会生成 TLS 证书、配对令牌和 `server/runtime/robot.json`。重复执行会沿用已有证书和令牌。变更公网地址时需要用现有 TLS 私钥重新签发匹配新地址的证书，重新生成配对配置后更新机器人。服务器的会话、词汇进度和额度数据库位于 `server/runtime/data/`。
+脚本会生成 TLS 证书、配对令牌和 `server/runtime/robot.json`。重复执行会沿用已有证书和令牌。脚本会显示证书到期日，并在证书即将到期时停止部署。续期可沿用 TLS 私钥，保留机器人信任的公钥指纹。变更公网地址或 TLS 私钥后，重新生成配对配置并更新机器人。服务器的会话、词汇进度和额度数据库位于 `server/runtime/data/`。
 
 ## 配对并安装机器人
 
@@ -51,3 +55,16 @@ sudo docker compose -f server/compose.cloud.yml logs --tail=80 relay
 ## 配置与隐私
 
 仓库里的 `config/` 只提供参数模板。实际地址、密钥、配对文件、签名私钥和设备备份在本地 `.local/`，服务器运行文件在 `server/runtime/`。Git 忽略这两个目录。备份上述目录时限制访问权限。公开仓库中的客户端必须由使用者构建和配对。
+
+## 依赖与验证
+
+Python 依赖固定为已验证的版本，Docker 基础镜像固定摘要。Debian 系统包从签名源安装，便于在重建时接收系统更新。
+
+```bash
+(cd client && go test ws.go cloud.go ws_test.go && go test ./internal/release)
+python3 -m venv .venv
+.venv/bin/python -m pip install -r server/requirements.txt
+PYTHONPATH=server .venv/bin/python -m unittest discover -s server/tests
+```
+
+源码按 [MIT 许可证](LICENSE) 发布。自备词库和录音按各自许可证使用。

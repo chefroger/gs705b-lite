@@ -30,6 +30,7 @@ if [[ ! -s runtime/tls/key.pem && ! -s runtime/tls/cert.pem ]]; then
         -subj "/CN=$host" -addext "subjectAltName=$san:$host" \
         -keyout runtime/tls/key.pem -out runtime/tls/cert.pem
 fi
+openssl x509 -in runtime/tls/cert.pem -noout -enddate
 openssl x509 -in runtime/tls/cert.pem -noout -checkend 86400 >/dev/null
 openssl verify -CAfile runtime/tls/cert.pem "$verify_flag" "$host" runtime/tls/cert.pem >/dev/null
 chown root:10001 runtime/tls/{key,cert}.pem

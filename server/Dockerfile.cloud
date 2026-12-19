@@ -1,4 +1,4 @@
-FROM public.ecr.aws/docker/library/python:3.12-slim
+FROM public.ecr.aws/docker/library/python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
 
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 TZ=Asia/Shanghai
 WORKDIR /app
@@ -16,7 +16,7 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends fonts-noto-cjk \
     && rm -rf /var/lib/apt/lists/*
 
-COPY main.py config.py cloud_limits.py cloud_relay.py dashboard.py game_stream.py memory.py vad.py audio_utils.py web_search.py ./
+COPY main.py config.py cloud_limits.py cloud_relay.py dashboard.py game_stream.py memory.py vad.py audio_utils.py ./
 COPY backends/__init__.py backends/base.py backends/deepseek_backend.py backends/deepseek_search.py ./backends/
 USER 10001:10001
 EXPOSE 8765/tcp

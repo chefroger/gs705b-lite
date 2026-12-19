@@ -5,6 +5,7 @@ import (
 	"flag"
 	"fmt"
 	"math"
+	"math/rand"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -440,9 +441,18 @@ func (a *App) runIdleTimeoutLoop() {
 }
 
 func (a *App) runWSLoop(pcmOut *ALSAPCM) {
+	const firstDelay = 2 * time.Second
+	const maxDelay = time.Minute
+	delay := firstDelay
+	pauseReconnect := func() {
+		jitter := time.Duration(rand.Int63n(int64(delay/2) + 1))
+		time.Sleep(delay/2 + jitter)
+		delay = min(delay*2, maxDelay)
+	}
+
 	for {
 		targetURL := a.serverURL
-		localIP, _ := GetLocalIPv4AndBroadcast()
+		localIP := getLocalIPv4()
 		fmt.Printf("[WS] Connecting to %s ...\n", targetURL)
 		ws, err := DialWS(targetURL, 5*time.Second, a.cloud)
 		if err != nil {
@@ -452,10 +462,11 @@ func (a *App) runWSLoop(pcmOut *ALSAPCM) {
 			a.ws = nil
 			a.mode = "disconnected"
 			a.mu.Unlock()
-			time.Sleep(2 * time.Second)
+			pauseReconnect()
 			continue
 		}
 
+		connectedAt := time.Now()
 		fmt.Println("[WS] Connected!")
 		a.mu.Lock()
 		a.ws = ws
@@ -552,7 +563,10 @@ func (a *App) runWSLoop(pcmOut *ALSAPCM) {
 		a.connected = false
 		a.mode = "disconnected"
 		a.mu.Unlock()
-		time.Sleep(2 * time.Second)
+		if time.Since(connectedAt) >= 30*time.Second {
+			delay = firstDelay
+		}
+		pauseReconnect()
 	}
 }
 

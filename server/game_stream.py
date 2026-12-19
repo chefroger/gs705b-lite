@@ -25,6 +25,7 @@ SPEECH_DIR = ASSET_DIR / "liuxiaoyan_web" / "docs" / "speech"
 GAME_FRAME_MAGIC = b"GIMG"
 SCREEN_W = 800
 SCREEN_H = 480
+SPEECH_ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
 
 
 def _clean_ipa(value):
@@ -374,11 +375,12 @@ class GameStreamer:
             pcm = self._speech_cache.get(key)
 
             if pcm is None:
-                speech_id = word.get("s", "")
-                ogg_path = (SPEECH_DIR / f"{speech_id}.ogg") if speech_id else None
-                if ogg_path and ogg_path.exists():
-                    pcm = await self._decode_audio_to_pcm(str(ogg_path))
-                elif self._reserve_tts is None or self._reserve_tts():
+                speech_id = word.get("s")
+                if isinstance(speech_id, str) and SPEECH_ID.fullmatch(speech_id):
+                    path = (SPEECH_DIR / f"{speech_id}.ogg").resolve()
+                    if path.parent == SPEECH_DIR.resolve() and path.is_file():
+                        pcm = await self._decode_audio_to_pcm(str(path))
+                if not pcm and (self._reserve_tts is None or self._reserve_tts()):
                     async with asyncio.timeout(15):
                         pcm = await self._tts_fallback_pcm(word["w"][:100])
 
