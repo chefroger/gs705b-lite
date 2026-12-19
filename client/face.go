@@ -14,6 +14,10 @@ func wakeButtonContains(x, y int) bool {
 		y >= wakeButtonY && y < wakeButtonY+wakeButtonH
 }
 
+func demoButtonContains(x, y int) bool {
+	return x >= 28 && x < 208 && y >= 404 && y < 456
+}
+
 func mixColor(top, bottom uint32, y, height int) uint32 {
 	var color uint32
 	for shift := 0; shift < 24; shift += 8 {
@@ -37,7 +41,17 @@ func (fb *Framebuffer) drawEllipse(x, y, rx, ry int, top, bottom uint32, scanlin
 }
 
 func (fb *Framebuffer) drawRobotFace(st UIState, t float64) {
-	bob := int(3 * math.Sin(t*2))
+	mood, age := st.Expression, st.ExpressionAge
+	pose := expressionPose(mood, age, st.Level)
+	if st.Demo {
+		if st.DemoIndex > 0 {
+			previous := expressionPose(demoExpressions[st.DemoIndex-1], demoSlot.Seconds(), 0)
+			pose = blendPose(previous, pose, taper(age, .27))
+		}
+	} else {
+		pose = blendPose(expressionPose(st.PreviousExpression, st.PreviousExpressionAge, st.Level), pose, taper(age, .23))
+	}
+	bob := int(2*math.Sin(t*2) + pose.bob)
 	fb.drawEllipse(400, 378, 166, 12, 0x111c2d, 0x0b1020, false)
 	fb.drawEllipse(400, 231+bob, 239, 146, 0xe3eaf1, 0x8297b2, false)
 	fb.drawEllipse(400, 226+bob, 231, 139, 0xf9fcff, 0xd0dce9, false)
@@ -47,26 +61,48 @@ func (fb *Framebuffer) drawRobotFace(st UIState, t float64) {
 	fb.FillRoundRect(234, 160+bob, 332, 145, 70, 0x080f1d)
 	fb.FillRoundRect(345, 153+bob, 110, 3, 1, 0x34435a)
 
-	gazeX, gazeY, eyeHeight := 0, bob+2, 39
-	bright := st.Connected
-	switch st.Mode {
-	case "listening":
-		eyeHeight += int(9 * min(st.Level, 1))
-		if math.Mod(t, 4.6) > 4.4 {
-			eyeHeight = 5
+	if mood == neutral || mood == attentive || mood == curious || mood == affectionate {
+		if blink := math.Abs(math.Mod(t, 4.9) - 4.6); blink < .12 {
+			closure := .12 + .88*taper(blink, .12)
+			pose.left.height *= closure
+			pose.right.height *= closure
+			pose.left.arch *= closure
+			pose.right.arch *= closure
 		}
-	case "thinking":
-		gazeX = int(24 * math.Sin(t*1.6))
-		gazeY -= 10
-		eyeHeight = 27
-	case "speaking":
-		eyeHeight = 30 + int(14*min(st.Level, 1)) + int(3*math.Sin(t*7))
-	default:
-		eyeHeight = 19
 	}
-	for _, x := range [...]int{321 + gazeX, 479 + gazeX} {
-		y := 228 + gazeY
-		fb.drawEye(x, y, 35, eyeHeight, bright)
+	x, y := int(pose.x), 229+bob+int(pose.y)
+	dim := (!st.Connected && !st.Demo) || mood == sleeping
+	fb.drawExpressiveEye(321+x, y, pose.left, dim)
+	fb.drawExpressiveEye(479+x, y, pose.right, dim)
+}
+
+func (fb *Framebuffer) drawExpressiveEye(x, y int, eye eyePose, dim bool) {
+	glow, core, light := uint32(0x14365e), uint32(0x249fff), uint32(0x99efff)
+	if dim {
+		glow, core, light = 0x172746, 0x416385, 0x6995b1
+	}
+	for column := -int(eye.width) - 3; column <= int(eye.width)+3; column++ {
+		u := float64(column) / (eye.width + 4)
+		w := math.Sqrt(1 - u*u)
+		center := y + int(eye.tilt*u-eye.arch*(1-u*u))
+		h := int((eye.height + 4) * w)
+		fb.FillRect(x+column, center-h, 1, 2*h+1, glow)
+	}
+	const bands = 6
+	var shades [bands]uint32
+	for band := range shades {
+		shades[band] = mixColor(light, core, band, bands-1)
+	}
+	for column := -int(eye.width); column <= int(eye.width); column++ {
+		u := float64(column) / eye.width
+		w := math.Sqrt(max(0, 1-u*u))
+		center := y + int(eye.tilt*u-eye.arch*(1-u*u))
+		h := int(eye.height * w)
+		height := 2*h + 1
+		for band, shade := range shades {
+			top, bottom := height*band/bands, height*(band+1)/bands
+			fb.FillRect(x+column, center-h+top, 1, bottom-top, shade)
+		}
 	}
 }
 
@@ -80,14 +116,16 @@ func (fb *Framebuffer) drawEye(x, y, rx, ry int, bright bool) {
 }
 
 func (fb *Framebuffer) drawIdleControls(st UIState, t float64) {
-	fb.drawEllipse(91, 430, 49, 23, 0xf5faff, 0xb1c4d8, false)
-	fb.FillRoundRect(52, 413, 78, 32, 15, 0x0a1323)
+	fb.FillRoundRect(28, 404, 180, 52, 26, 0x142439)
+	fb.drawEllipse(84, 430, 43, 21, 0xf5faff, 0xb1c4d8, false)
+	fb.FillRoundRect(50, 415, 68, 28, 14, 0x0a1323)
 	eyeHeight := 7
-	if math.Mod(t, 5.1) > 4.9 {
+	if st.IdleResting || math.Mod(t, 5.1) > 4.9 {
 		eyeHeight = 2
 	}
-	fb.drawEye(76, 429, 6, eyeHeight, st.Connected)
-	fb.drawEye(106, 429, 6, eyeHeight, st.Connected)
+	fb.drawEye(72, 429, 6, eyeHeight, st.Connected && !st.IdleResting)
+	fb.drawEye(96, 429, 6, eyeHeight, st.Connected && !st.IdleResting)
+	fb.DrawTextLeft("DEMO", 140, 422, 2, 0x97c9e6)
 
 	if !st.WakeAvailable {
 		return

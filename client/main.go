@@ -57,6 +57,13 @@ type App struct {
 	lastActive      time.Time
 	playCancel      uint64
 	dashboard       DashboardInfo
+	face            expression
+	previousFace    expression
+	faceStarted     time.Time
+	previousFaceAge float64
+	faceContext     expression
+	faceRequested   bool
+	demoStarted     time.Time
 
 	playCh    chan playChunk
 	captureCh chan []byte
@@ -87,7 +94,22 @@ func NewApp(serverURL string) *App {
 func (a *App) getUIState() UIState {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	now := time.Now()
+	index, demoAge, demo := demoFrame(now.Sub(a.demoStarted))
+	mood, age := a.face, now.Sub(a.faceStarted).Seconds()
+	previous, previousAge := a.previousFace, a.previousFaceAge
+	if a.faceStarted.IsZero() {
+		age = 1
+	}
+	if a.mode == "listening" && mood == waking && age >= 1 {
+		mood, age, previous, previousAge = attentive, age-1, waking, 1
+	}
+	if demo {
+		mood, age = demoExpressions[index], demoAge
+	}
 	return UIState{
+		Expression: mood, ExpressionAge: age, PreviousExpression: previous, PreviousExpressionAge: previousAge,
+		Demo: demo, DemoIndex: index, IdleResting: now.Sub(a.lastActive) >= 90*time.Second,
 		Mode:          a.mode,
 		Backend:       a.selectedBackend,
 		Connected:     a.connected,
@@ -96,7 +118,7 @@ func (a *App) getUIState() UIState {
 		Dashboard:     a.dashboard,
 		WakeAvailable: a.wakeAvailable,
 		WakeMuted:     a.wakeMuted,
-		WakePaused:    time.Now().Before(a.wakePausedUntil),
+		WakePaused:    now.Before(a.wakePausedUntil),
 	}
 }
 
@@ -116,13 +138,72 @@ func (a *App) adjustVolume(delta int) {
 }
 
 func (a *App) setMode(mode string) {
+	a.applyState(mode, "")
+}
+
+func (a *App) applyState(mode, text string) {
 	a.mu.Lock()
+	defer a.mu.Unlock()
+	now := time.Now()
+	previousMode := a.mode
 	a.mode = mode
-	a.lastActive = time.Now()
+	a.lastActive = now
 	if mode == "idle" || mode == "thinking" || mode == "disconnected" {
 		a.audioLevel = 0
 	}
-	a.mu.Unlock()
+	if mode != "idle" && mode != "disconnected" {
+		a.demoStarted = time.Time{}
+	}
+	mood := neutral
+	switch mode {
+	case "listening":
+		a.faceContext, a.faceRequested = neutral, false
+		mood = attentive
+		if previousMode == "listening" && a.face == waking {
+			mood = waking
+		}
+	case "thinking":
+		mood = curious
+		if text == "正在识别..." {
+			a.faceContext, a.faceRequested = neutral, false
+		} else if requested, ok := requestedExpression(text); ok {
+			a.faceContext, a.faceRequested = requested, true
+			mood = requested
+		} else if context, ok := matchEmotion(text, contextEmotions[:]); ok {
+			a.faceContext = context
+			switch context {
+			case sad, scared, annoyed:
+				mood = worried
+			default:
+				mood = context
+			}
+		}
+	case "speaking":
+		if a.faceRequested {
+			mood = a.faceContext
+		} else if response, ok := matchEmotion(text, responseEmotions[:]); ok {
+			mood = response
+		} else {
+			switch a.faceContext {
+			case sad, scared, worried, annoyed:
+				mood = affectionate
+			case happy:
+				mood = happy
+			}
+		}
+	case "disconnected":
+		mood = sleeping
+	}
+	a.changeExpression(mood, now)
+}
+
+// The caller holds a.mu.
+func (a *App) changeExpression(mood expression, now time.Time) {
+	if a.face == mood {
+		return
+	}
+	a.previousFace, a.previousFaceAge = a.face, min(5, now.Sub(a.faceStarted).Seconds())
+	a.face, a.faceStarted = mood, now
 }
 
 func (a *App) sendJSON(v any) {
@@ -280,7 +361,8 @@ func (a *App) runPlaybackLoop(pcmOut *ALSAPCM) {
 }
 
 func (a *App) wakeActive(now time.Time) bool {
-	return a.connected && a.mode == "idle" && a.wakeAvailable && !a.wakeMuted &&
+	_, _, demo := demoFrame(now.Sub(a.demoStarted))
+	return a.connected && a.mode == "idle" && !demo && a.wakeAvailable && !a.wakeMuted &&
 		!now.Before(a.wakePausedUntil) && !now.Before(a.wakeQuietUntil)
 }
 
@@ -316,6 +398,7 @@ func (a *App) acceptWake() {
 	a.mode = "listening"
 	a.lastActive = time.Now()
 	a.wakeQuietUntil = a.lastActive.Add(450 * time.Millisecond)
+	a.changeExpression(waking, a.lastActive)
 	generation := a.playCancel
 	a.mu.Unlock()
 	wakeBacklight()
@@ -440,6 +523,21 @@ func (a *App) runInputHandler(pcmOut *ALSAPCM) {
 		connected := a.connected
 		mode := a.mode
 		vocabAvailable := a.vocabAvailable
+		if ev.Source == "touch" {
+			now := time.Now()
+			_, _, demo := demoFrame(now.Sub(a.demoStarted))
+			if demo {
+				a.demoStarted = time.Time{}
+				a.mu.Unlock()
+				continue
+			}
+			if (mode == "idle" && demoButtonContains(ev.X, ev.Y)) ||
+				(mode == "disconnected" && ev.X >= 190 && ev.X < 610 && ev.Y >= 404 && ev.Y < 456) {
+				a.demoStarted = now
+				a.mu.Unlock()
+				continue
+			}
+		}
 		a.mu.Unlock()
 		if !connected {
 			continue
@@ -550,6 +648,7 @@ func (a *App) runWSLoop(pcmOut *ALSAPCM) {
 			a.connected = false
 			a.ws = nil
 			a.mode = "disconnected"
+			a.changeExpression(sleeping, time.Now())
 			a.mu.Unlock()
 			pauseReconnect()
 			continue
@@ -563,6 +662,7 @@ func (a *App) runWSLoop(pcmOut *ALSAPCM) {
 		a.vocabAvailable = false
 		a.wakeAvailable = false
 		a.mode = "idle"
+		a.changeExpression(neutral, time.Now())
 		a.mu.Unlock()
 
 		a.sendJSON(map[string]any{"type": "hello", "device": "gs705b", "ip": localIP, "wake_supported": true})
@@ -615,7 +715,7 @@ func (a *App) runWSLoop(pcmOut *ALSAPCM) {
 						_ = pcmOut.Drop()
 						_ = pcmOut.Prepare()
 					}
-					a.setMode(msg.State)
+					a.applyState(msg.State, msg.Text)
 				case "wake_detected":
 					a.acceptWake()
 				case "wake_paused":
@@ -661,6 +761,7 @@ func (a *App) runWSLoop(pcmOut *ALSAPCM) {
 		a.ws = nil
 		a.connected = false
 		a.mode = "disconnected"
+		a.changeExpression(sleeping, time.Now())
 		a.mu.Unlock()
 		if time.Since(connectedAt) >= 30*time.Second {
 			delay = firstDelay

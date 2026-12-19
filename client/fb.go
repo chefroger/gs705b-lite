@@ -506,17 +506,24 @@ type DashboardInfo struct {
 }
 
 type UIState struct {
-	Mode          string // "disconnected", "select", "idle", "listening", "thinking", "speaking", "game"
-	Backend       string
-	Connected     bool
-	Level         float64 // 0..1 audio energy
-	Battery       int
-	Charging      bool
-	VolumePct     int
-	Dashboard     DashboardInfo
-	WakeAvailable bool
-	WakeMuted     bool
-	WakePaused    bool
+	Mode                  string // "disconnected", "select", "idle", "listening", "thinking", "speaking", "game"
+	Backend               string
+	Connected             bool
+	Level                 float64 // 0..1 audio energy
+	Battery               int
+	Charging              bool
+	VolumePct             int
+	Dashboard             DashboardInfo
+	WakeAvailable         bool
+	WakeMuted             bool
+	WakePaused            bool
+	Expression            expression
+	ExpressionAge         float64
+	PreviousExpression    expression
+	PreviousExpressionAge float64
+	IdleResting           bool
+	Demo                  bool
+	DemoIndex             int
 }
 
 func ReadBatteryInfo() (int, bool) {
@@ -568,12 +575,12 @@ func (fb *Framebuffer) drawFace(st UIState, t float64) {
 	}
 	fb.DrawTextLeft(batText, fbW-110, 22, 3, batColor)
 
-	if st.Mode == "idle" {
+	if st.Mode == "idle" && !st.Demo {
 		fb.renderIdleDashboard(st, t)
 		return
 	}
 
-	hint := "CONNECTING"
+	hint := "CONNECTING  -  TAP FOR DEMO"
 	switch st.Mode {
 	case "listening":
 		hint = "LISTENING"
@@ -584,8 +591,18 @@ func (fb *Framebuffer) drawFace(st UIState, t float64) {
 	}
 	fb.drawRobotFace(st, t)
 
+	if st.Demo {
+		fb.DrawTextCentered(expressionNames[st.Expression], 392, 2, 0x6acfff)
+		hint = "TAP TO EXIT"
+	}
+
 	// --- Bottom Touch Hint Pill ---
 	pillColor := rgb565(20, 29, 48)
+	if st.Mode == "disconnected" && !st.Demo {
+		fb.FillRoundRect(190, 404, 420, 52, 26, pillColor)
+		fb.DrawTextCentered(hint, 430, 2, rgb565(226, 232, 240))
+		return
+	}
 	fb.FillRoundRect(240, 404, 320, 52, 26, pillColor)
 	fb.DrawTextCentered(hint, 430, 3, rgb565(226, 232, 240))
 }
