@@ -60,3 +60,23 @@ func TestReminderCancellationDisambiguatesAndPreservesOtherEntries(t *testing.T)
 		t.Fatalf("another timer should still exist: %v", result)
 	}
 }
+
+func TestAgendaExcludesTimersAndLaterReminders(t *testing.T) {
+	store, err := openReminderStore(filepath.Join(t.TempDir(), "reminders.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	for _, cmd := range []reminderCommand{
+		{Action: "add", Kind: "timer", Seconds: 300},
+		{Action: "add", Kind: "reminder", Seconds: 300},
+		{Action: "add", Kind: "reminder", Seconds: 7200},
+	} {
+		if result := store.apply(cmd); result.Status != "ok" {
+			t.Fatalf("creation failed: %v", result)
+		}
+	}
+	if result := store.apply(reminderCommand{Action: "day", Due: now.Add(time.Hour).Unix()}); result.Status != "ok" || result.Count != 1 {
+		t.Fatalf("agenda should include only the reminder before the boundary: %v", result)
+	}
+}

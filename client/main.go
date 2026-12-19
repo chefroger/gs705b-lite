@@ -69,6 +69,7 @@ type App struct {
 	faceContext     expression
 	faceRequested   bool
 	demoStarted     time.Time
+	miniGame        miniGame
 	reminders       *reminderStore
 	reminderCh      chan []byte
 
@@ -128,6 +129,7 @@ func (a *App) getUIState() UIState {
 		WakeMuted:     a.wakeMuted,
 		WakePaused:    now.Before(a.wakePausedUntil),
 		Reminders:     a.reminders.summary(),
+		MiniGame:      a.miniGame,
 	}
 }
 
@@ -381,7 +383,7 @@ func (a *App) runPlaybackLoop(pcmOut *ALSAPCM) {
 
 func (a *App) wakeActive(now time.Time) bool {
 	_, _, demo := demoFrame(now.Sub(a.demoStarted))
-	return a.connected && a.mode == "idle" && !demo && a.reminders.summary().Due == 0 && a.wakeAvailable && !a.wakeMuted &&
+	return a.connected && a.mode == "idle" && !demo && a.miniGame.kind == noMiniGame && a.reminders.summary().Due == 0 && a.wakeAvailable && !a.wakeMuted &&
 		!now.Before(a.wakePausedUntil) && !now.Before(a.wakeQuietUntil)
 }
 
@@ -552,11 +554,26 @@ func (a *App) runInputHandler(pcmOut *ALSAPCM) {
 		connected := a.connected
 		mode := a.mode
 		vocabAvailable := a.vocabAvailable
+		if a.miniGame.kind != noMiniGame {
+			switch ev.Source {
+			case "touch":
+				a.miniGame.touch(ev.X, ev.Y)
+			case "record", "home", "power":
+				a.miniGame = miniGame{}
+			}
+			a.mu.Unlock()
+			continue
+		}
 		if ev.Source == "touch" {
 			now := time.Now()
 			_, _, demo := demoFrame(now.Sub(a.demoStarted))
 			if demo {
 				a.demoStarted = time.Time{}
+				a.mu.Unlock()
+				continue
+			}
+			if (mode == "idle" || mode == "disconnected") && miniGameButtonContains(ev.X, ev.Y) {
+				a.miniGame = miniGame{kind: gameMenu}
 				a.mu.Unlock()
 				continue
 			}
@@ -694,7 +711,7 @@ func (a *App) runWSLoop(pcmOut *ALSAPCM) {
 		a.changeExpression(neutral, time.Now())
 		a.mu.Unlock()
 
-		a.sendJSON(map[string]any{"type": "hello", "device": "gs705b", "ip": localIP, "wake_supported": true, "reminders_supported": a.reminders != nil})
+		a.sendJSON(map[string]any{"type": "hello", "device": "gs705b", "ip": localIP, "wake_supported": true, "reminders_supported": a.reminders != nil, "agenda_supported": a.reminders != nil})
 
 		for {
 			op, payload, err := ws.ReadMessage()

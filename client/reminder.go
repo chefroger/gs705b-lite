@@ -183,6 +183,19 @@ func (r *reminderStore) apply(cmd reminderCommand) reminderResult {
 		result.Seconds = min(maxReminderSeconds, info.Seconds)
 		return result
 	}
+	if cmd.Action == "day" {
+		until := time.Unix(cmd.Due, 0)
+		if !until.After(now) || until.Sub(now) > 26*time.Hour {
+			return result
+		}
+		result.Status = "ok"
+		for _, item := range r.items {
+			if item.Kind == "reminder" && item.Due > now.UnixMilli() && item.Due < until.UnixMilli() {
+				result.Count++
+			}
+		}
+		return result
+	}
 	if (cmd.Kind != "timer" && cmd.Kind != "reminder") || len([]rune(cmd.Label)) > 40 || !validReminderLabel(cmd.LabelTile) {
 		return result
 	}

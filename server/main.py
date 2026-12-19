@@ -2,7 +2,7 @@ import asyncio
 import json
 import logging
 import os
-from datetime import datetime
+from datetime import datetime, timedelta
 from functools import partial
 from typing import TYPE_CHECKING, Callable, Optional
 
@@ -12,10 +12,12 @@ from websockets.asyncio.server import ServerConnection
 from backends import create_backend
 from config import Config
 from dashboard import DashboardProvider
-from game_stream import GameStreamer, SCREEN_H, SCREEN_W
-from memory import DATA_DIR
+from game_stream import GameStreamer, PROGRESS_PATH, SCREEN_H, SCREEN_W
+from memory import DATA_DIR, MemoryStore
 from reminders import parse_reminder, reminder_reply, render_reminder_label
 from vad import EnergyVAD
+from vocab_review import due_words
+from voice_tools import Notes, voice_intent
 from wake import WAKE_MAGIC, valid_wake_packet
 
 if TYPE_CHECKING:
@@ -74,6 +76,8 @@ class RobotSession:
         self._wake_task: Optional[asyncio.Task] = None
         self._wake_supported = False
         self._reminders_supported = False
+        self._agenda_supported = False
+        self._review_after_turn = False
         self._reminder_id = 0
         self._reminder_result: asyncio.Future | None = None
         self._hands_free = False
@@ -136,7 +140,7 @@ class RobotSession:
         async with self._send_lock:
             await self.ws.send(pcm_chunk)
 
-    async def start_game(self) -> None:
+    async def start_game(self, *, scheduled_review: bool = False) -> None:
         if self.game is not None:
             return
         if not self.cfg.cloud_vocab or self.limits.vocab_active:
@@ -157,6 +161,10 @@ class RobotSession:
                 except websockets.ConnectionClosed:
                     pass
 
+        async def on_review_complete() -> None:
+            self._dashboard_notice = "REVIEW COMPLETE"
+            await self.stop_game()
+
         try:
             await self.cancel_turn()
             await self.stop_dashboard_loop()
@@ -167,6 +175,9 @@ class RobotSession:
                 reserve_bytes=self.limits.vocab_transfer_allowed,
                 reserve_tts=self.limits.vocab_tts_allowed,
                 on_limit=on_limit,
+                scheduled_review=scheduled_review,
+                today=lambda: self.dashboard.local_now().date(),
+                on_review_complete=on_review_complete,
             )
             self.game = game
             await self.send_state("game", "背单词")
@@ -192,6 +203,8 @@ class RobotSession:
             self.start_dashboard_loop()
 
     async def cancel_turn(self) -> None:
+        if self._turn_task is asyncio.current_task():
+            return
         if self._turn_task and not self._turn_task.done():
             self._turn_task.cancel()
             try:
@@ -200,13 +213,49 @@ class RobotSession:
                 pass
         self._turn_task = None
 
-    async def handle_reminder(self, text: str) -> str | None:
+    def review_count(self, now: datetime) -> int:
+        if not self.cfg.cloud_vocab:
+            return 0
+        progress = MemoryStore._load_json(PROGRESS_PATH, {})
+        return len(due_words(progress.get("wrong_list", []), progress.get("review_schedule", {}), now.date()))
+
+    async def handle_voice_command(self, text: str) -> str | None:
         now = self.dashboard.local_now()
+        if intent := voice_intent(text):
+            action, value = intent
+            if action == "review":
+                if not self.cfg.cloud_vocab:
+                    return "背单词还没有开启。"
+                if self.limits.vocab_active:
+                    return "背单词正在使用，请稍后打开复习。"
+                if not self.review_count(now):
+                    return "今天还没有到期的错词。"
+                self._review_after_turn = True
+                return ""
+            if action == "brief":
+                speech = await self.dashboard.local_reply("播报当地时间和天气") or ""
+                if self._agenda_supported:
+                    tomorrow = (now + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+                    agenda = await self.request_reminder({"action": "day", "due": int(tomorrow.timestamp())}, now)
+                    if agenda.get("status") == "ok":
+                        count = agenda["count"]
+                        speech += f"今天还有{count}条待响提醒。" if count else "今天没有待响的提醒。"
+                if count := self.review_count(now):
+                    speech += f"还有{count}个错词到期，可以说复习背错的单词。"
+                return speech
+            try:
+                return Notes(DATA_DIR / "voice_notes.json").reply(action, value, now)
+            except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                return "便签操作暂时没有完成。"
+
         command = parse_reminder(text, now)
         if not isinstance(command, dict):
             return command
         if not self._reminders_supported:
             return "请先把机器人更新到支持本机计时和提醒的版本。"
+        return reminder_reply(command, await self.request_reminder(command, now), now)
+
+    async def request_reminder(self, command: dict, now: datetime) -> dict:
         label = ""
         if command["action"] == "add" and command.get("label"):
             label = await asyncio.to_thread(render_reminder_label, command["label"])
@@ -219,15 +268,16 @@ class RobotSession:
                 "now": int(now.timestamp() * 1000), "label_tile": label, **command,
             })
             async with asyncio.timeout(5):
-                return reminder_reply(command, await result, now)
+                return await result
         except TimeoutError:
-            return reminder_reply(command, {}, now)
+            return {}
         finally:
             if not result.done():
                 result.cancel()
             self._reminder_result = None
 
     async def _run_turn(self, utterance_pcm: bytes) -> None:
+        self._review_after_turn = False
         remaining = 30 * 32000
         initial_location = self.dashboard.location.current
 
@@ -242,8 +292,11 @@ class RobotSession:
         try:
             async with asyncio.timeout(65):
                 await self.backend.handle_utterance(
-                    utterance_pcm[:15 * 32000], self.send_state, send_limited_audio, self.handle_reminder
+                    utterance_pcm[:15 * 32000], self.send_state, send_limited_audio, self.handle_voice_command
                 )
+            if self._review_after_turn:
+                await self.start_game(scheduled_review=True)
+                return
             await self.send_json({"type": "audio_end"})
             if self.dashboard.location.current != initial_location:
                 await self.send_dashboard_once()
@@ -323,6 +376,7 @@ class RobotSession:
         if mtype == "hello":
             self._wake_supported = ev.get("wake_supported") is True
             self._reminders_supported = ev.get("reminders_supported") is True
+            self._agenda_supported = self._reminders_supported and ev.get("agenda_supported") is True
             remote_ip = self.ws.remote_address[0] if self.ws.remote_address else ""
             peer_ip = remote_ip
             device = str(ev.get("device") or "gs705b")[:64]

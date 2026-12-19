@@ -267,6 +267,7 @@ var font5x7 = map[rune][7]uint8{
 	'/': {0x01, 0x02, 0x02, 0x04, 0x08, 0x08, 0x10},
 	'?': {0x0E, 0x11, 0x01, 0x06, 0x04, 0x00, 0x04},
 	'+': {0x00, 0x04, 0x04, 0x1F, 0x04, 0x04, 0x00},
+	'=': {0x00, 0x00, 0x1F, 0x00, 0x1F, 0x00, 0x00},
 	'$': {0x04, 0x0F, 0x14, 0x0E, 0x05, 0x1E, 0x04},
 	'°': {0x06, 0x09, 0x09, 0x06, 0x00, 0x00, 0x00},
 	' ': {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00},
@@ -530,6 +531,7 @@ type UIState struct {
 	Demo                  bool
 	DemoIndex             int
 	Reminders             reminderSummary
+	MiniGame              miniGame
 }
 
 func ReadBatteryInfo() (int, bool) {
@@ -593,6 +595,14 @@ func (fb *Framebuffer) drawFace(st UIState, t float64) {
 		fb.FillRoundRect(240, 404, 320, 52, 26, 0x25405a)
 		fb.DrawTextCentered("TAP TO DISMISS", 430, 3, 0xffffff)
 		return
+	}
+	if st.MiniGame.kind != noMiniGame {
+		fb.drawMiniGame(st.MiniGame, t)
+		return
+	}
+	if (st.Mode == "idle" || st.Mode == "disconnected") && !st.Demo {
+		fb.FillRoundRect(373, 11, 120, 42, 17, 0x142439)
+		fb.DrawTextAtCenter("PLAY", 433, 32, 2, 0x96d7ff)
 	}
 	if st.Mode == "idle" && !st.Demo {
 		fb.renderIdleDashboard(st, t)

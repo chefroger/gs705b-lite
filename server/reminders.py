@@ -14,7 +14,7 @@ _UNITS = {"小时": 3600, "钟头": 3600, "分钟": 60, "分": 60, "秒钟": 1, 
 _MAX_SECONDS = 7 * 86400
 
 
-def _number(text: str) -> int:
+def spoken_number(text: str) -> int:
     if text.isascii() and text.isdigit():
         return int(text)
     total = digit = 0
@@ -39,7 +39,7 @@ def _duration(text: str) -> int | None:
         if part.start() != consumed:
             return None
         amount, unit = part.groups()
-        total += _UNITS[unit] // 2 if amount == "半" else _number(amount) * _UNITS[unit]
+        total += _UNITS[unit] // 2 if amount == "半" else spoken_number(amount) * _UNITS[unit]
         consumed = part.end()
     if consumed != len(text) or not 1 <= total <= _MAX_SECONDS:
         return None
@@ -48,8 +48,8 @@ def _duration(text: str) -> int | None:
 
 def _clock_time(match: re.Match, now: datetime) -> int | None:
     day, period, hour, minute, half = match.groups()[:5]
-    hour = _number(hour)
-    minute = 30 if half else _number(minute or "0")
+    hour = spoken_number(hour)
+    minute = 30 if half else spoken_number(minute or "0")
     rollover = 0
     if period or day == "今晚":
         if hour > 12:

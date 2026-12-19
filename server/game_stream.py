@@ -1,4 +1,5 @@
 import asyncio
+from datetime import date
 from contextlib import suppress
 import io
 import json
@@ -19,6 +20,8 @@ logger = logging.getLogger("gs705b.game")
 DATA_DIR = Path(__file__).resolve().parent / "data"
 ASSET_DIR = Path(os.getenv("GS705B_VOCAB_ASSET_DIR", str(DATA_DIR)))
 VOCAB_DB_PATH = ASSET_DIR / "vocab_db.json"
+from vocab_review import due_words, next_review
+
 PROGRESS_PATH = DATA_DIR / "vocab_progress.json"
 SPEECH_DIR = ASSET_DIR / "liuxiaoyan_web" / "docs" / "speech"
 
@@ -204,11 +207,18 @@ class GameStreamer:
         reserve_bytes: Callable[[int], bool] | None = None,
         reserve_tts: Callable[[], bool] | None = None,
         on_limit: Callable[[], Awaitable[None]] | None = None,
+        on_review_complete: Callable[[], Awaitable[None]] | None = None,
+        today: Callable[[], date] = date.today,
+        scheduled_review: bool = False,
     ):
         self._send_binary = send_binary
         self._reserve_bytes = reserve_bytes
         self._reserve_tts = reserve_tts
         self._on_limit = on_limit
+        self._on_review_complete = on_review_complete
+        self._today = today
+        self._scheduled_review = scheduled_review
+        self._schedule: dict[str, dict] = {}
         self._jpeg_quality = jpeg_quality
         self._running = False
 
@@ -255,6 +265,7 @@ class GameStreamer:
             self._book_id = d.get("book_id", "gk")
             self._mastered = {k: set(v) for k, v in d.get("mastered", {}).items()}
             self._wrong_list = d.get("wrong_list", [])
+            self._schedule = d.get("review_schedule", {})
             self._best_streak = int(d.get("best_streak", 0))
         except Exception as e:
             logger.debug("Failed to load vocab_progress.json: %s", e)
@@ -266,6 +277,8 @@ class GameStreamer:
                 "book_id": self._book_id,
                 "mastered": {k: sorted(v) for k, v in self._mastered.items()},
                 "wrong_list": self._wrong_list[-300:],
+                "review_schedule": {w["w"]: self._schedule[w["w"]] for w in self._wrong_list[-300:]
+                                    if w["w"] in self._schedule},
                 "best_streak": self._best_streak,
             }
             tmp = PROGRESS_PATH.with_suffix(".tmp")
@@ -281,6 +294,8 @@ class GameStreamer:
         return ids
 
     def _current_book_name(self) -> str:
+        if self._scheduled_review:
+            return f"到期错词({len(self._current_pool())})"
         if self._book_id == "wrong":
             return f"错词本({len(self._wrong_list)})"
         for b in _vocab_db.books:
@@ -289,6 +304,8 @@ class GameStreamer:
         return "高中3500"
 
     def _current_pool(self) -> list[dict]:
+        if self._scheduled_review:
+            return due_words(self._wrong_list, self._schedule, self._today())
         if self._book_id == "wrong":
             if self._wrong_list:
                 return self._wrong_list
@@ -308,7 +325,7 @@ class GameStreamer:
     async def stop(self) -> None:
         self._running = False
         for t in (self._audio_task, self._next_task):
-            if t and not t.done():
+            if t and t is not asyncio.current_task() and not t.done():
                 t.cancel()
         self._audio_task = None
         self._next_task = None
@@ -319,7 +336,11 @@ class GameStreamer:
         if not self._running:
             return
         pool = self._current_pool()
-        if len(pool) < 4:
+        if not pool and self._scheduled_review:
+            if self._on_review_complete:
+                await self._on_review_complete()
+            return
+        if not pool:
             pool = _vocab_db.packs.get("gk", [])
 
         self._selected_idx = -1
@@ -327,11 +348,11 @@ class GameStreamer:
         self._is_review_card = False
 
         # Re-test a recent wrong word every few questions
-        if self._book_id != "wrong" and self._review_queue and random.random() < 0.35:
+        if not self._scheduled_review and self._book_id != "wrong" and self._review_queue and random.random() < 0.35:
             word = self._review_queue.pop(0)
             self._is_review_card = True
         else:
-            mastered_set = self._mastered.setdefault(self._book_id, set())
+            mastered_set = set() if self._scheduled_review else self._mastered.get(self._book_id, set())
             unlearned = [w for w in pool if w["w"] not in mastered_set]
             candidates = unlearned if unlearned else pool
             word = random.choice(candidates)
@@ -339,6 +360,8 @@ class GameStreamer:
         # Pick 3 distinct distractors from the current book (or gk fallback)
         distractor_pool = pool if len(pool) >= 4 else _vocab_db.packs.get("gk", [])
         distractors: list[dict] = []
+        if not distractor_pool:
+            distractor_pool = pool
         used_words = {word["w"].lower()}
         used_meanings = {_shorten_meaning(word["m"])}
         attempts = 0
@@ -498,6 +521,8 @@ class GameStreamer:
 
         # 1. Switch wordbook button (top-left)
         if self._in_box(x, y, self.BTN_BOOK):
+            if self._scheduled_review:
+                return
             if self._next_task and not self._next_task.done():
                 self._next_task.cancel()
             cycle = self._book_cycle_ids()
@@ -517,7 +542,7 @@ class GameStreamer:
         if self._locked:
             return
         for idx, box in enumerate(self.OPTION_BOXES):
-            if self._in_box(x, y, box):
+            if idx < len(self._options) and self._in_box(x, y, box):
                 await self._select_option(idx)
                 return
 
@@ -531,9 +556,13 @@ class GameStreamer:
             self._streak += 1
             if self._streak > self._best_streak:
                 self._best_streak = self._streak
-            if self._book_id == "wrong":
-                # Remove from wrong list once answered correctly in wrong-book review
-                self._wrong_list = [w for w in self._wrong_list if w["w"] != word["w"]]
+            if self._book_id == "wrong" or self._scheduled_review:
+                review = next_review(self._today(), self._schedule.get(word["w"]), correct=True)
+                if review is None:
+                    self._wrong_list = [w for w in self._wrong_list if w["w"] != word["w"]]
+                    self._schedule.pop(word["w"], None)
+                else:
+                    self._schedule[word["w"]] = review
             else:
                 self._mastered.setdefault(self._book_id, set()).add(word["w"])
             self._save_progress()
@@ -546,6 +575,7 @@ class GameStreamer:
             if word:
                 if not any(w["w"] == word["w"] for w in self._wrong_list):
                     self._wrong_list.append(word)
+                self._schedule[word["w"]] = next_review(self._today(), None, correct=False)
                 if not any(w["w"] == word["w"] for w in self._review_queue):
                     self._review_queue.append(word)
                 self._save_progress()
@@ -573,13 +603,14 @@ class GameStreamer:
         draw.rounded_rectangle(self.BTN_BOOK, radius=14, fill=(24, 38, 64), outline=(56, 189, 248), width=2)
         book_label = f"{self._current_book_name()}"
         bx0, by0, bx1, by1 = self.BTN_BOOK
-        draw.polygon([(bx1-24,31),(bx1-12,31),(bx1-18,38)], fill=(240,249,255))
+        if not self._scheduled_review:
+            draw.polygon([(bx1-24,31),(bx1-12,31),(bx1-18,38)], fill=(240,249,255))
         draw.text(((bx0 + bx1) / 2, (by0 + by1) / 2), book_label, font=self._f_top, fill=(240, 249, 255), anchor="mm")
 
         # Progress & Streak
         pool_len = len(self._current_pool())
         mastered_n = len(self._mastered.get(self._book_id, set())) if self._book_id != "wrong" else 0
-        if self._book_id == "wrong":
+        if self._scheduled_review or self._book_id == "wrong":
             stat_txt = f"待复习 {pool_len} 词  ·  连击 {self._streak}"
         else:
             stat_txt = f"已掌握 {mastered_n}/{pool_len}  ·  连击 {self._streak}"

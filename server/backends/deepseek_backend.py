@@ -213,13 +213,13 @@ class DeepSeekVoiceBackend(VoiceBackend):
     ) -> None:
         await send_state("thinking", "正在识别...")
         user_text = (await self._transcribe(pcm_16k_mono))[:800]
-        logger.info("ASR: %s", user_text)
         if not user_text:
             await send_state("listening", "")
             return
 
         if local_command is not None and (reply := await local_command(user_text)) is not None:
-            await self._speak_reply(reply, send_state, send_audio)
+            if reply:
+                await self._speak_reply(reply, send_state, send_audio)
             return
 
         if (reply := await self.dashboard.local_reply(user_text)) is not None:
