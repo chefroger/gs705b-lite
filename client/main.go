@@ -16,6 +16,11 @@ import (
 	"time"
 )
 
+const (
+	maxVolume  = 40 // Hardware DAC PA maximum.
+	bootVolume = maxVolume / 2
+)
+
 type ServerMsg struct {
 	Type         string `json:"type"`
 	State        string `json:"state"`
@@ -83,7 +88,7 @@ func NewApp(serverURL string) *App {
 	return &App{
 		serverURL:  serverURL,
 		mode:       "disconnected",
-		volume:     28, // 70% comfortable default
+		volume:     bootVolume,
 		lastActive: time.Now(),
 		playCh:     make(chan playChunk, 1024),
 		captureCh:  make(chan []byte, 32),
@@ -117,7 +122,7 @@ func (a *App) getUIState() UIState {
 		Backend:       a.selectedBackend,
 		Connected:     a.connected,
 		Level:         a.audioLevel,
-		VolumePct:     a.volume * 100 / 40,
+		VolumePct:     a.volume * 100 / maxVolume,
 		Dashboard:     a.dashboard,
 		WakeAvailable: a.wakeAvailable,
 		WakeMuted:     a.wakeMuted,
@@ -128,16 +133,10 @@ func (a *App) getUIState() UIState {
 
 func (a *App) adjustVolume(delta int) {
 	a.mu.Lock()
-	v := a.volume + delta
-	if v < 0 {
-		v = 0
-	}
-	if v > 40 {
-		v = 40
-	}
+	v := min(maxVolume, max(0, a.volume+delta))
 	a.volume = v
 	a.mu.Unlock()
-	fmt.Printf("[VOL] DAC PA Volume -> %d/40 (%d%%)\n", v, v*100/40)
+	fmt.Printf("[VOL] DAC PA Volume -> %d/%d (%d%%)\n", v, maxVolume, v*100/maxVolume)
 	_ = exec.Command("tinymix", "15", strconv.Itoa(v)).Run()
 }
 
@@ -832,7 +831,7 @@ func initAudioMixer() {
 	cmds := [][]string{
 		{"tinymix", "28", "i2s"},
 		{"tinymix", "35", "1"},
-		{"tinymix", "15", "28"},
+		{"tinymix", "15", strconv.Itoa(bootVolume)},
 		{"tinymix", "18", "1"},
 		{"tinymix", "19", "1"},
 	}
