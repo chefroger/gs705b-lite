@@ -2,7 +2,7 @@
 import os
 import sqlite3
 from collections import Counter, deque
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from time import monotonic
 from zoneinfo import ZoneInfo
@@ -62,11 +62,14 @@ class CloudLimits:
         self.budget = DailyBudget(data_dir / "quota.sqlite3")
         self.voice_day = int(os.getenv("GS705B_VOICE_TURNS_DAY", "60"))
         self.voice_month = int(os.getenv("GS705B_VOICE_TURNS_MONTH", "900"))
+        self.wake_day = int(os.getenv("GS705B_WAKE_DAY", "80"))
+        self.wake_month = int(os.getenv("GS705B_WAKE_MONTH", "1200"))
+        self.wake_rate = TokenBucket(rate=0.125, capacity=2)
         self.ota_day = int(os.getenv("GS705B_OTA_MIB_DAY", "32")) << 20
         self.ota_month = int(os.getenv("GS705B_OTA_MIB_MONTH", "256")) << 20
         self.vocab_day = int(os.getenv("GS705B_VOCAB_MIB_DAY", "20")) << 20
         self.vocab_month = int(os.getenv("GS705B_VOCAB_MIB_MONTH", "576")) << 20
-        if min(self.voice_day, self.voice_month, self.ota_day, self.ota_month, self.vocab_day, self.vocab_month) < 0:
+        if min(self.voice_day, self.voice_month, self.wake_day, self.wake_month, self.ota_day, self.ota_month, self.vocab_day, self.vocab_month) < 0:
             raise ValueError("Cloud quotas must be non-negative")
         self.connected = Counter()
         self.total_connections = 0
@@ -115,6 +118,15 @@ class CloudLimits:
             return "对话额度已用完"
         self.recent_turns.append(now)
         return None
+
+    def wake_admission(self) -> tuple[bool, int]:
+        if not self.wake_rate.allow(1):
+            return False, 0
+        if self.budget.reserve("wake", 1, self.wake_day, self.wake_month):
+            return True, 0
+        now = datetime.now(self.budget.timezone)
+        midnight = (now + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+        return False, min(86400, max(1, int((midnight - now).total_seconds()) + 1))
 
     def download_allowed(self, size: int) -> bool:
         return self.budget.reserve("ota_bytes", size, self.ota_day, self.ota_month)

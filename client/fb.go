@@ -486,6 +486,7 @@ func (fb *Framebuffer) renderIdleDashboard(st UIState, t float64) {
 	// --- Bottom Touch Hint Pill ---
 	fb.FillRoundRect(240, 404, 320, 52, 26, rgb565(20, 29, 48))
 	fb.DrawTextCentered("TAP TO TALK", 430, 3, rgb565(226, 232, 240))
+	fb.drawIdleControls(st, t)
 }
 
 type DashboardInfo struct {
@@ -505,14 +506,17 @@ type DashboardInfo struct {
 }
 
 type UIState struct {
-	Mode      string // "disconnected", "select", "idle", "listening", "thinking", "speaking", "game"
-	Backend   string
-	Connected bool
-	Level     float64 // 0..1 audio energy
-	Battery   int
-	Charging  bool
-	VolumePct int
-	Dashboard DashboardInfo
+	Mode          string // "disconnected", "select", "idle", "listening", "thinking", "speaking", "game"
+	Backend       string
+	Connected     bool
+	Level         float64 // 0..1 audio energy
+	Battery       int
+	Charging      bool
+	VolumePct     int
+	Dashboard     DashboardInfo
+	WakeAvailable bool
+	WakeMuted     bool
+	WakePaused    bool
 }
 
 func ReadBatteryInfo() (int, bool) {
@@ -529,6 +533,11 @@ func ReadBatteryInfo() (int, bool) {
 }
 
 func (fb *Framebuffer) RenderFace(st UIState, t float64) {
+	fb.drawFace(st, t)
+	fb.Present()
+}
+
+func (fb *Framebuffer) drawFace(st UIState, t float64) {
 	bg := rgb565(10, 14, 26)
 	fb.Clear(bg)
 
@@ -559,124 +568,26 @@ func (fb *Framebuffer) RenderFace(st UIState, t float64) {
 	}
 	fb.DrawTextLeft(batText, fbW-110, 22, 3, batColor)
 
-	// In idle (TAP TO TALK) mode, show the full-screen desktop dashboard (clock/weather/server stats)
 	if st.Mode == "idle" {
 		fb.renderIdleDashboard(st, t)
-		fb.Present()
 		return
 	}
 
-	// --- Expressive Landscape Robot Eyes (800x480) ---
-	var eyeColor uint32
-	var hint string
+	hint := "CONNECTING"
 	switch st.Mode {
 	case "listening":
-		eyeColor = rgb565(52, 211, 153) // bright mint
 		hint = "LISTENING"
 	case "thinking":
-		eyeColor = rgb565(251, 191, 36) // warm amber
 		hint = "THINKING"
 	case "speaking":
-		eyeColor = rgb565(96, 165, 250) // vibrant sky blue
 		hint = "TAP TO STOP"
-	case "idle":
-		eyeColor = rgb565(56, 189, 248) // calm cyan
-		hint = "TAP TO TALK"
-	default:
-		eyeColor = rgb565(100, 116, 139) // slate
-		hint = "CONNECTING"
 	}
-
-	eyeW := 168
-	eyeH := 156
-	eyeY := 102
-	leftX := 156
-	rightX := fbW - 156 - eyeW
-
-	// Subtle vertical breathing
-	breath := int(math.Sin(t*2.0) * 5.0)
-	eyeY += breath
-
-	// Periodic natural blink in idle/listening
-	blinkPhase := math.Mod(t, 4.2)
-	if (st.Mode == "idle" || st.Mode == "listening") && blinkPhase > 4.02 {
-		eyeH = 18
-		eyeY += 69
-	}
-
-	// Thinking gaze shift
-	gazeX := 0
-	if st.Mode == "thinking" {
-		gazeX = int(math.Sin(t*3.2) * 28.0)
-		eyeH = 136
-		eyeY += 10
-	}
-
-	// Speaking dynamic bounce
-	if st.Mode == "speaking" {
-		boost := int(st.Level * 24.0)
-		eyeH = 148 + boost
-		eyeY -= boost / 2
-	}
-
-	fb.FillRoundRect(leftX+gazeX, eyeY, eyeW, eyeH, 44, eyeColor)
-	fb.FillRoundRect(rightX+gazeX, eyeY, eyeW, eyeH, 44, eyeColor)
-
-	// Eye specular highlight when open
-	if eyeH > 40 {
-		hl := rgb565(224, 242, 254)
-		fb.FillCircle(leftX+gazeX+44, eyeY+38, 16, hl)
-		fb.FillCircle(rightX+gazeX+44, eyeY+38, 16, hl)
-	}
-
-	// --- Mouth / Activity Area (y=295..375) ---
-	switch st.Mode {
-	case "listening":
-		barCount := 9
-		barW := 22
-		gap := 16
-		totalW := barCount*barW + (barCount-1)*gap
-		startX := (fbW - totalW) / 2
-		for i := 0; i < barCount; i++ {
-			wave := 0.5 + 0.5*math.Sin(t*7.0+float64(i)*0.8)
-			amp := st.Level*68.0 + 14.0*wave
-			h := int(14.0 + amp)
-			if h > 76 {
-				h = 76
-			}
-			fb.FillRoundRect(startX+i*(barW+gap), 336-h/2, barW, h, 9, eyeColor)
-		}
-	case "thinking":
-		for i := 0; i < 3; i++ {
-			pulse := 0.5 + 0.5*math.Sin(t*6.0-float64(i)*1.1)
-			r := 11 + int(pulse*9.0)
-			fb.FillCircle(340+i*60, 336, r, eyeColor)
-		}
-	case "speaking":
-		barCount := 11
-		barW := 20
-		gap := 14
-		totalW := barCount*barW + (barCount-1)*gap
-		startX := (fbW - totalW) / 2
-		for i := 0; i < barCount; i++ {
-			centerWeight := 1.0 - math.Abs(float64(i)-5.0)/6.0
-			wave := 0.4 + 0.6*math.Abs(math.Sin(t*10.0+float64(i)*0.7))
-			h := int(12.0 + (st.Level*76.0+12.0)*centerWeight*wave)
-			if h > 82 {
-				h = 82
-			}
-			fb.FillRoundRect(startX+i*(barW+gap), 336-h/2, barW, h, 9, eyeColor)
-		}
-	default:
-		fb.FillRoundRect(340, 330, 120, 12, 6, rgb565(30, 58, 95))
-	}
+	fb.drawRobotFace(st, t)
 
 	// --- Bottom Touch Hint Pill ---
 	pillColor := rgb565(20, 29, 48)
 	fb.FillRoundRect(240, 404, 320, 52, 26, pillColor)
 	fb.DrawTextCentered(hint, 430, 3, rgb565(226, 232, 240))
-
-	fb.Present()
 }
 
 // RenderJPEG decodes a JPEG frame from the server and blits it onto the 800x480 logical backbuffer.

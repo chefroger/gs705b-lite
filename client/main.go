@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"path/filepath"
 	"strconv"
 	"sync"
 	"syscall"
@@ -32,6 +33,8 @@ type ServerMsg struct {
 	Disk         int    `json:"disk"`
 	Usage        string `json:"usage"`
 	VocabEnabled bool   `json:"vocab_enabled"`
+	WakeEnabled  bool   `json:"wake_enabled"`
+	RetrySeconds int    `json:"retry_seconds"`
 }
 
 type App struct {
@@ -44,6 +47,11 @@ type App struct {
 	mode            string // "disconnected", "select", "idle", "listening", "thinking", "speaking", "game"
 	selectedBackend string // Empty until the user selects a backend in the full build.
 	vocabAvailable  bool
+	wakeAvailable   bool
+	wakeMuted       bool
+	wakeMuteFile    string
+	wakeQuietUntil  time.Time
+	wakePausedUntil time.Time
 	audioLevel      float64
 	volume          int // 0..40 (hardware DAC PA Volume)
 	lastActive      time.Time
@@ -52,6 +60,7 @@ type App struct {
 
 	playCh    chan playChunk
 	captureCh chan []byte
+	wakeCh    chan []byte
 	inputCh   chan InputEvent
 	frameCh   chan []byte
 }
@@ -69,6 +78,7 @@ func NewApp(serverURL string) *App {
 		lastActive: time.Now(),
 		playCh:     make(chan playChunk, 1024),
 		captureCh:  make(chan []byte, 32),
+		wakeCh:     make(chan []byte, 1),
 		inputCh:    make(chan InputEvent, 8),
 		frameCh:    make(chan []byte, 2),
 	}
@@ -78,12 +88,15 @@ func (a *App) getUIState() UIState {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return UIState{
-		Mode:      a.mode,
-		Backend:   a.selectedBackend,
-		Connected: a.connected,
-		Level:     a.audioLevel,
-		VolumePct: a.volume * 100 / 40,
-		Dashboard: a.dashboard,
+		Mode:          a.mode,
+		Backend:       a.selectedBackend,
+		Connected:     a.connected,
+		Level:         a.audioLevel,
+		VolumePct:     a.volume * 100 / 40,
+		Dashboard:     a.dashboard,
+		WakeAvailable: a.wakeAvailable,
+		WakeMuted:     a.wakeMuted,
+		WakePaused:    time.Now().Before(a.wakePausedUntil),
 	}
 }
 
@@ -266,12 +279,59 @@ func (a *App) runPlaybackLoop(pcmOut *ALSAPCM) {
 	}
 }
 
+func (a *App) wakeActive(now time.Time) bool {
+	return a.connected && a.mode == "idle" && a.wakeAvailable && !a.wakeMuted &&
+		!now.Before(a.wakePausedUntil) && !now.Before(a.wakeQuietUntil)
+}
+
+func (a *App) toggleWake() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if !a.wakeAvailable {
+		return false
+	}
+	var err error
+	if a.wakeMuted {
+		err = os.Remove(a.wakeMuteFile)
+		if os.IsNotExist(err) {
+			err = nil
+		}
+	} else {
+		err = os.WriteFile(a.wakeMuteFile, []byte("disabled\n"), 0600)
+	}
+	if err != nil {
+		fmt.Printf("[WAKE] Cannot change preference: %v\n", err)
+		return true
+	}
+	a.wakeMuted = !a.wakeMuted
+	return true
+}
+
+func (a *App) acceptWake() {
+	a.mu.Lock()
+	if !a.wakeActive(time.Now()) {
+		a.mu.Unlock()
+		return
+	}
+	a.mode = "listening"
+	a.lastActive = time.Now()
+	a.wakeQuietUntil = a.lastActive.Add(450 * time.Millisecond)
+	generation := a.playCancel
+	a.mu.Unlock()
+	wakeBacklight()
+	a.playCh <- playChunk{gen: generation, data: wakeChime()}
+	a.playCh <- playChunk{gen: generation}
+	a.sendJSON(map[string]any{"type": "start_listening", "via_wake": true})
+}
+
 func (a *App) runCaptureLoop(pcmIn *ALSAPCM) {
 	const frames = 320       // 20ms at 16kHz
 	const batchTarget = 3200 // 100ms at 16kHz S16LE mono (10 WS/TLS frames/sec instead of 50)
 	raw := make([]byte, frames*8)
 	mono := make([]byte, frames*2)
 	batch := make([]byte, 0, batchTarget)
+	var wake wakeDetector
+	var nextProbe time.Time
 
 	for {
 		n, err := pcmIn.ReadFrames(raw, frames)
@@ -280,16 +340,32 @@ func (a *App) runCaptureLoop(pcmIn *ALSAPCM) {
 			continue
 		}
 
+		now := time.Now()
 		a.mu.Lock()
-		listening := a.connected && a.mode == "listening"
+		listening := a.connected && a.mode == "listening" && !now.Before(a.wakeQuietUntil)
+		probe := a.wakeActive(now) && !now.Before(nextProbe)
 		a.mu.Unlock()
 
-		if !listening {
+		if !probe {
+			wake.reset()
+		}
+		if !listening && !probe {
 			batch = batch[:0]
 			continue
 		}
 
 		meanSq := ConvertS32StereoToS16Mono(raw, n, mono)
+		if probe {
+			batch = batch[:0]
+			if packet := wake.feed(mono[:n*2], math.Sqrt(meanSq)*32768); packet != nil {
+				select {
+				case a.wakeCh <- packet:
+					nextProbe = now.Add(8 * time.Second)
+				default:
+				}
+			}
+			continue
+		}
 		rms := math.Sqrt(meanSq) * 4.0
 		if rms > 1.0 {
 			rms = 1.0
@@ -323,16 +399,26 @@ func (a *App) runCaptureLoop(pcmIn *ALSAPCM) {
 }
 
 func (a *App) runUplinkLoop() {
-	for pkt := range a.captureCh {
+	for {
+		var packet []byte
+		var candidate bool
+		select {
+		case packet = <-a.captureCh:
+		case packet = <-a.wakeCh:
+			candidate = true
+		}
 		a.mu.Lock()
-		listening := a.connected && a.mode == "listening"
+		now := time.Now()
+		allowed := a.connected && a.mode == "listening" && !now.Before(a.wakeQuietUntil)
+		if candidate {
+			allowed = a.wakeActive(now)
+		}
 		ws := a.ws
 		a.mu.Unlock()
-		if !listening || ws == nil {
-			continue
-		}
-		if err := ws.WriteBinary(pkt); err != nil {
-			time.Sleep(50 * time.Millisecond)
+		if allowed && ws != nil {
+			if err := ws.WriteBinary(packet); err != nil {
+				time.Sleep(50 * time.Millisecond)
+			}
 		}
 	}
 }
@@ -408,6 +494,9 @@ func (a *App) runInputHandler(pcmOut *ALSAPCM) {
 
 		switch mode {
 		case "idle":
+			if ev.Source == "touch" && wakeButtonContains(ev.X, ev.Y) && a.toggleWake() {
+				continue
+			}
 			a.setMode("listening")
 			a.sendJSON(map[string]string{"type": "start_listening"})
 		case "speaking", "thinking":
@@ -472,10 +561,11 @@ func (a *App) runWSLoop(pcmOut *ALSAPCM) {
 		a.ws = ws
 		a.connected = true
 		a.vocabAvailable = false
+		a.wakeAvailable = false
 		a.mode = "idle"
 		a.mu.Unlock()
 
-		a.sendJSON(map[string]string{"type": "hello", "device": "gs705b", "ip": localIP})
+		a.sendJSON(map[string]any{"type": "hello", "device": "gs705b", "ip": localIP, "wake_supported": true})
 
 		for {
 			op, payload, err := ws.ReadMessage()
@@ -526,9 +616,18 @@ func (a *App) runWSLoop(pcmOut *ALSAPCM) {
 						_ = pcmOut.Prepare()
 					}
 					a.setMode(msg.State)
+				case "wake_detected":
+					a.acceptWake()
+				case "wake_paused":
+					if msg.RetrySeconds > 0 && msg.RetrySeconds <= 86400 {
+						a.mu.Lock()
+						a.wakePausedUntil = time.Now().Add(time.Duration(msg.RetrySeconds) * time.Second)
+						a.mu.Unlock()
+					}
 				case "dashboard":
 					a.mu.Lock()
 					a.vocabAvailable = msg.VocabEnabled
+					a.wakeAvailable = msg.WakeEnabled
 					a.dashboard = DashboardInfo{
 						Ready:   true,
 						Time:    msg.Time,
@@ -676,6 +775,9 @@ func main() {
 
 	app := NewApp(*serverURL)
 	app.cloud = cloud
+	app.wakeMuteFile = filepath.Join(filepath.Dir(*configPath), "gs705b-wake-disabled")
+	_, wakeMuteError := os.Stat(app.wakeMuteFile)
+	app.wakeMuted = wakeMuteError == nil
 	if cloud != nil {
 		app.selectedBackend = "deepseek"
 		go runOTA(*serverURL, executable, cloud)

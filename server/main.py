@@ -15,6 +15,7 @@ from dashboard import DashboardProvider
 from game_stream import GameStreamer, SCREEN_H, SCREEN_W
 from memory import DATA_DIR
 from vad import EnergyVAD
+from wake import WAKE_MAGIC, valid_wake_packet
 
 if TYPE_CHECKING:
     from cloud_limits import CloudLimits
@@ -69,6 +70,10 @@ class RobotSession:
         )
         self.state = "idle"
         self._turn_task: Optional[asyncio.Task] = None
+        self._wake_task: Optional[asyncio.Task] = None
+        self._wake_supported = False
+        self._hands_free = False
+        self._listen_deadline = 0.0
         self._send_lock = asyncio.Lock()
         self.dashboard = dashboard
         self._dashboard_task: Optional[asyncio.Task] = None
@@ -81,6 +86,7 @@ class RobotSession:
             snap = await self.dashboard.get_snapshot()
             snap["usage"] = self._dashboard_notice or f"{self.limits.voice_day} VOICE TURNS/DAY"
             snap["vocab_enabled"] = self.cfg.cloud_vocab
+            snap["wake_enabled"] = self.cfg.voice_wake and self._wake_supported
             await self.send_json(snap)
         except Exception as e:
             logger.debug("Dashboard push skipped: %s", e)
@@ -114,6 +120,12 @@ class RobotSession:
 
     async def send_state(self, state: str, text: str = "") -> None:
         self.state = state
+        if state in {"idle", "game"}:
+            self._hands_free = False
+        if state == "listening" and self._hands_free:
+            self._listen_deadline = asyncio.get_running_loop().time() + 15
+        if state != "idle":
+            await self.cancel_wake()
         await self.send_json({"type": "state", "state": state, "text": text})
 
     async def send_audio(self, pcm_chunk: bytes) -> None:
@@ -213,11 +225,43 @@ class RobotSession:
             logger.warning("Cloud voice turn failed: %s", type(e).__name__)
             await self.send_state("listening", "出错: 云端语音暂时无法完成，请稍后再试")
 
+    async def cancel_wake(self) -> None:
+        task, self._wake_task = self._wake_task, None
+        if task and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    async def _check_wake(self, pcm: bytes) -> None:
+        try:
+            async with asyncio.timeout(18):
+                matched = await self.backend.recognize_wake(pcm)
+            if matched and self.state == "idle":
+                await self.send_json({"type": "wake_detected"})
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("Wake recognition did not finish: %s", type(exc).__name__)
+
     async def handle_message(self, message: str | bytes) -> None:
         if isinstance(message, bytes):
+            if message.startswith(WAKE_MAGIC):
+                if (self.state == "idle" and self.cfg.voice_wake and self._wake_supported
+                    and (not self._wake_task or self._wake_task.done())
+                    and valid_wake_packet(message)):
+                    allowed, pause = self.limits.wake_admission()
+                    if allowed:
+                        self._wake_task = asyncio.create_task(self._check_wake(message[len(WAKE_MAGIC):]))
+                    elif pause:
+                        await self.send_json({"type": "wake_paused", "retry_seconds": pause})
+                return
             if self.state != "listening":
                 return
             _, utterance = self.vad.feed(message)
+            if (utterance is None and self._hands_free and not self.vad.in_speech
+                and asyncio.get_running_loop().time() >= self._listen_deadline):
+                self.vad.reset()
+                await self.send_state("idle")
+                return
             if utterance is not None:
                 dur_s = len(utterance) / (16000 * 2)
                 logger.info("Detected utterance: %.2fs (%d bytes)", dur_s, len(utterance))
@@ -246,6 +290,7 @@ class RobotSession:
         ):
             return
         if mtype == "hello":
+            self._wake_supported = ev.get("wake_supported") is True
             remote_ip = self.ws.remote_address[0] if self.ws.remote_address else ""
             peer_ip = remote_ip
             device = str(ev.get("device") or "gs705b")[:64]
@@ -255,6 +300,7 @@ class RobotSession:
             await self.send_state("idle", "")
             self.start_dashboard_loop()
         elif mtype == "start_listening":
+            self._hands_free = self.cfg.voice_wake and self._wake_supported and ev.get("via_wake") is True
             self._dashboard_notice = ""
             await self.cancel_turn()
             self.vad.reset()
@@ -313,6 +359,7 @@ async def handle_client(
         await session.stop_game(notify=False)
         await session.stop_dashboard_loop()
         await session.cancel_turn()
+        await session.cancel_wake()
         await session.backend.aclose()
 
 
@@ -331,10 +378,10 @@ async def handle_cloud_client(
     try:
         def validate(message: str | bytes) -> bool:
             if isinstance(message, bytes):
-                return (
+                valid = valid_wake_packet(message) if message.startswith(WAKE_MAGIC) else (
                     0 < len(message) <= 8192 and len(message) % 2 == 0
-                    and audio_bytes.allow(len(message)) and audio_frames.allow(1)
                 )
+                return valid and audio_bytes.allow(len(message)) and audio_frames.allow(1)
             return len(message.encode("utf-8")) <= 4096 and commands.allow(1)
 
         await handle_client(ws, cfg, limits, validate, dashboard)

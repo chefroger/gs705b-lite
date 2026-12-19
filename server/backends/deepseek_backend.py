@@ -14,6 +14,7 @@ from audio_utils import mp3_bytes_to_pcm16_chunks, pcm16_to_wav_bytes
 from config import Config
 from dashboard import DashboardProvider
 from memory import MemoryStore
+from wake import matches_wake_phrase
 from .base import SendAudioFn, SendStateFn, VoiceBackend
 from .deepseek_search import lookup_tools, verified_summary
 
@@ -66,6 +67,9 @@ class DeepSeekVoiceBackend(VoiceBackend):
         )
         response.raise_for_status()
         return (response.json().get("text") or "").strip()
+
+    async def recognize_wake(self, pcm: bytes) -> bool:
+        return matches_wake_phrase(await self._transcribe(pcm))
 
     def _save_turn(self, user_text: str, assistant_text: str) -> None:
         if assistant_text:

@@ -9,6 +9,7 @@ load_dotenv(Path(__file__).parent / ".env")
 @dataclass
 class Config:
     cloud_lite: bool = os.getenv("GS705B_CLOUD_LITE") == "1"
+    voice_wake: bool = os.getenv("GS705B_WAKE_ENABLED") == "1"
     cloud_vocab: bool = os.getenv("GS705B_CLOUD_VOCAB") == "1"
     backend: str = os.getenv("BACKEND", "deepseek").strip().lower()
     host: str = os.getenv("HOST", "0.0.0.0")

@@ -1,6 +1,6 @@
 # GS705B Lite
 
-智伴 1X（GS705B）的云端语音中转与 ARMv7 机器人客户端。机器人通过加密 WebSocket 连到自己的服务器。语音链路使用硅基流动识别、DeepSeek 对话和 Edge TTS 播报。新闻与资料查询会先播放等待提示，然后通过 DeepSeek 内置工具交叉校验来源。待机显示时钟与天气，背单词可选启用。客户端支持签名 OTA 和启动失败回退。
+智伴 1X（GS705B）的云端语音中转与 ARMv7 机器人客户端。机器人通过加密 WebSocket 连到自己的服务器。语音链路使用硅基流动识别、DeepSeek 对话和 Edge TTS 播报。新闻与资料查询会先播放等待提示，然后通过 DeepSeek 内置工具交叉校验来源。待机显示时钟与天气，背单词和语音唤醒可选启用。客户端支持签名 OTA 和启动失败回退。
 
 ## 适用范围
 
@@ -41,6 +41,12 @@ sudo docker compose -f server/compose.cloud.yml logs --tail=80 relay
 说“把位置改成上海”或“把城市设为伦敦”，让机器人记住所选城市。遇到同名城市，可以说“把位置改成波特兰，俄勒冈州”。常见城市支持中文名，也可使用英文名。然后说“现在几点”“今天天气怎么样”或“播报当地时间和天气”。待机时钟也会切换到所选城市的时区，夏令时按该时区处理。
 
 城市保存在服务器 `server/runtime/data/location.json`，重启后沿用。首次设置前使用 `WEATHER_CITY` 和 `WEATHER_TIMEZONE` 的初始配置。语音设置只保存城市和对应时区，不按公网 IP 变更位置。天气数据共享 30 分钟缓存。地名与时区通过 [Open-Meteo Geocoding](https://open-meteo.com/en/docs/geocoding-api) 查询，地点数据来自 [GeoNames](https://www.geonames.org/)，天气来自 [wttr.in](https://github.com/chubin/wttr.in)。
+
+## 语音唤醒
+
+在服务端配置 `GS705B_WAKE_ENABLED=1` 并更新客户端。待机时连贯地说“你好，智伴”或“你好，小智”，听到提示音后再提问。唤醒后约 15 秒没有开始说话，机器人会回到待机。点待机屏右下角的 `WAKE ON` 可关闭，设置会在重启后保留。还可以点屏幕开始对话。
+
+待机时设备在本地检测疑似语音，将最长 2 秒的片段发给硅基流动核对唤醒词。唤醒识别单独限额，默认每天 80 次、每月 1,200 次，分别由 `GS705B_WAKE_DAY` 和 `GS705B_WAKE_MONTH` 控制。按每段 2 秒计算，月上限为 40 分钟候选音频，约 77 MB 原始音频上行，另计协议开销。达到额度后仍可点屏幕对话。
 
 ## OTA 发布
 
