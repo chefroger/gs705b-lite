@@ -6,83 +6,19 @@ import re
 import shutil
 import subprocess
 import time
-from datetime import datetime, timezone
+from datetime import datetime
 from typing import Any
+from zoneinfo import ZoneInfo
 from urllib.parse import quote
 
 import httpx
 
+from location import AmbiguousCity, CityNotFound, Location, LocationStore, local_intent
+from memory import DATA_DIR
+
 logger = logging.getLogger("gs705b.dashboard")
 
 WEEKDAYS_EN = ("MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN")
-
-# Common Chinese cities -> uppercase ASCII label for the robot's bitmap screen
-CN_CITY_MAP: dict[str, str] = {
-    "北京": "BEIJING",
-    "上海": "SHANGHAI",
-    "天津": "TIANJIN",
-    "重庆": "CHONGQING",
-    "深圳": "SHENZHEN",
-    "广州": "GUANGZHOU",
-    "杭州": "HANGZHOU",
-    "南京": "NANJING",
-    "武汉": "WUHAN",
-    "成都": "CHENGDU",
-    "西安": "XIAN",
-    "苏州": "SUZHOU",
-    "青岛": "QINGDAO",
-    "大连": "DALIAN",
-    "厦门": "XIAMEN",
-    "长沙": "CHANGSHA",
-    "郑州": "ZHENGZHOU",
-    "济南": "JINAN",
-    "哈尔滨": "HARBIN",
-    "沈阳": "SHENYANG",
-    "昆明": "KUNMING",
-    "合肥": "HEFEI",
-    "福州": "FUZHOU",
-    "宁波": "NINGBO",
-    "无锡": "WUXI",
-    "东莞": "DONGGUAN",
-    "佛山": "FOSHAN",
-    "珠海": "ZHUHAI",
-    "海口": "HAIKOU",
-    "三亚": "SANYA",
-    "香港": "HONG KONG",
-    "澳门": "MACAU",
-    "台北": "TAIPEI",
-    "石家庄": "SHIJIAZHUANG",
-    "太原": "TAIYUAN",
-    "呼和浩特": "HOHHOT",
-    "长春": "CHANGCHUN",
-    "南昌": "NANCHANG",
-    "南宁": "NANNING",
-    "贵阳": "GUIYANG",
-    "拉萨": "LHASA",
-    "兰州": "LANZHOU",
-    "西宁": "XINING",
-    "银川": "YINCHUAN",
-    "乌鲁木齐": "URUMQI",
-    "温州": "WENZHOU",
-    "泉州": "QUANZHOU",
-    "常州": "CHANGZHOU",
-    "南通": "NANTONG",
-    "徐州": "XUZHOU",
-    "烟台": "YANTAI",
-    "潍坊": "WEIFANG",
-    "唐山": "TANGSHAN",
-    "保定": "BAODING",
-    "洛阳": "LUOYANG",
-    "嘉兴": "JIAXING",
-    "绍兴": "SHAOXING",
-    "金华": "JINHUA",
-    "惠州": "HUIZHOU",
-    "中山": "ZHONGSHAN",
-    "江门": "JIANGMEN",
-    "汕头": "SHANTOU",
-    "桂林": "GUILIN",
-    "威海": "WEIHAI",
-}
 
 _IS_LINUX = platform.system() == "Linux"
 _PREV_PROC_CPU: tuple[int, int] | None = None
@@ -206,125 +142,143 @@ def _classify_weather(desc: str, code: str) -> tuple[str, str]:
 class DashboardProvider:
     """Provides live server clock, CPU/MEM/DISK stats, cached weather."""
 
-    def __init__(self, weather_ttl: float = 1800.0):
+    def __init__(self, weather_ttl: float = 1800.0, location_store: LocationStore | None = None):
         self.weather_ttl = weather_ttl
-        self._cached_city = ""
-        self._cached_weather: dict[str, str] = {
-            "city": "",
-            "temp": "--",
-            "range": "",
-            "cond": "SET WEATHER CITY",
-            "icon": "unknown",
-        }
+        self.location = location_store or LocationStore(DATA_DIR / "location.json")
+        self._cached_location: Location | None = None
+        self._cached_weather: dict[str, str] = {}
         self._weather_ts = 0.0
-        self._fetching_weather = False
+        self._weather_task: asyncio.Task | None = None
 
-    async def _refresh_weather(self, query_city: str, ascii_label: str) -> None:
-        if self._fetching_weather:
-            return
-        self._fetching_weather = True
+    def local_now(self) -> datetime:
+        return datetime.now(ZoneInfo(self.location.current.timezone))
+
+    async def _refresh_weather(self, place: Location) -> None:
         try:
             async with httpx.AsyncClient(timeout=8.0, follow_redirects=True) as client:
                 resp = await client.get(
-                    f"https://wttr.in/{quote(query_city, safe='')}",
+                    f"https://wttr.in/{quote(place.query, safe='')}",
                     params={"format": "j1"},
                     headers={"User-Agent": "curl/8.0"},
                 )
                 resp.raise_for_status()
-                if query_city == self._cached_city:
-                    data = resp.json()
-                    cur = data["current_condition"][0]
-                    temp = str(cur.get("temp_C", "--"))
-                    desc = cur.get("weatherDesc", [{}])[0].get("value", "")
-                    code = str(cur.get("weatherCode", ""))
-                    cond, icon = _classify_weather(desc, code)
-                    today = data.get("weather", [{}])[0]
-                    tmin = today.get("mintempC")
-                    tmax = today.get("maxtempC")
-                    temp_range = (
-                        f"{tmin}/{tmax}C" if tmin is not None and tmax is not None else ""
-                    )
-
-                    label = ascii_label
-                    if not label:
-                        area = (
-                            data.get("nearest_area", [{}])[0]
-                            .get("areaName", [{}])[0]
-                            .get("value", "")
-                        )
-                        label = area.upper()[:14] if area and area.isascii() else "LOCAL"
-
-                    self._cached_weather = {
-                        "city": label,
-                        "temp": temp,
-                        "range": temp_range,
-                        "cond": cond,
-                        "icon": icon,
-                    }
-                    logger.info(
-                        "Dashboard weather updated: %s %sC %s (%s)",
-                        label,
-                        temp,
-                        cond,
-                        temp_range,
-                    )
-        except Exception as e:
-            if query_city == self._cached_city:
+                data = resp.json()
+            if place != self.location.current:
+                return
+            current = data["current_condition"][0]
+            temp = str(int(current["temp_C"]))
+            desc = current.get("weatherDesc", [{}])[0].get("value", "")
+            cond, icon = _classify_weather(desc, str(current.get("weatherCode", "")))
+            date = self.local_now().date().isoformat()
+            today = next((day for day in data.get("weather", []) if day.get("date") == date), {})
+            low, high = today.get("mintempC"), today.get("maxtempC")
+            self._cached_weather = {
+                "city": place.label,
+                "temp": temp,
+                "range": f"{int(low)}/{int(high)}C" if low is not None and high is not None else "",
+                "date": date,
+                "cond": cond,
+                "icon": icon,
+            }
+        except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError):
+            if place == self.location.current:
                 cached = self._cached_weather["temp"] != "--"
                 self._cached_weather["cond"] = "CACHED WEATHER" if cached else "WEATHER OFFLINE"
-            logger.warning("Dashboard weather refresh failed for %s: %s", query_city, e)
-        finally:
-            self._fetching_weather = False
+            logger.warning("Dashboard weather refresh failed")
+
+    def _ensure_weather(self) -> asyncio.Task | None:
+        place = self.location.current
+        if place != self._cached_location:
+            if self._weather_task and not self._weather_task.done():
+                self._weather_task.cancel()
+            self._cached_location = place
+            self._weather_task = None
+            self._weather_ts = 0.0
+            self._cached_weather = {
+                "city": place.label, "temp": "--", "range": "", "date": "",
+                "cond": "LOADING..." if place.query else "SET WEATHER CITY", "icon": "unknown",
+            }
+        if self._weather_task and not self._weather_task.done():
+            return self._weather_task
+        now = time.monotonic()
+        if place.query and (not self._weather_ts or now - self._weather_ts >= self.weather_ttl):
+            self._weather_ts = now
+            self._weather_task = asyncio.create_task(self._refresh_weather(place))
+            return self._weather_task
+        return None
+
+    async def local_reply(self, text: str) -> str | None:
+        intent = local_intent(text)
+        if not intent:
+            return None
+        action, city = intent
+        if action == "set":
+            try:
+                place = await self.location.update(city)
+            except AmbiguousCity:
+                return "找到了几个同名城市。请再说一次城市名，并加上省、州或国家。"
+            except CityNotFound:
+                return "我没找到这个城市。请说城市名，可以加上省份或国家，也可以试试英文名。"
+            except (httpx.HTTPError, OSError, ValueError, KeyError, TypeError):
+                logger.warning("Robot location update failed")
+                return "这次没能更新位置，暂时保留原来的设置。"
+            self._ensure_weather()
+            return f"已把位置改为{place.name}。以后会按当地时间和天气播报。"
+
+        place = self.location.current
+        reply = ""
+        if action in {"clock", "both"}:
+            now = self.local_now()
+            week = "一二三四五六日"[now.weekday()]
+            minute = "整" if now.minute == 0 else f"{now.minute}分"
+            city_name = f"{place.name}当地" if place.name else ""
+            reply = f"{city_name}现在是{now.hour}点{minute}，今天是{now.month}月{now.day}日，星期{week}。"
+        if action in {"weather", "both"}:
+            if not place.query:
+                return reply + "请先告诉我城市，例如说，把位置改成上海。"
+            if task := self._ensure_weather():
+                try:
+                    await asyncio.shield(task)
+                except asyncio.CancelledError:
+                    if not task.cancelled():
+                        raise
+            if place != self.location.current:
+                return reply + "位置刚刚变更了，请再问一次天气。"
+            weather = self._cached_weather
+            if weather["temp"] == "--":
+                return reply + f"暂时查不到{place.name}的天气。"
+            condition = {
+                "sun": "晴", "partly": "局部多云", "cloud": "阴或多云", "rain": "有雨",
+                "storm": "有雷暴", "snow": "有雪", "fog": "有雾",
+            }.get(weather["icon"], "")
+            update = "上次更新时" if weather["cond"] == "CACHED WEATHER" else "现在"
+            prefix = f"{place.name}{update}"
+            reply += f"{prefix}{condition + '，' if condition else ''}气温{weather['temp']}摄氏度。"
+            if weather["range"] and weather["date"] == self.local_now().date().isoformat():
+                low, high = weather["range"].removesuffix("C").split("/")
+                reply += f"今天最低{low}度，最高{high}度。"
+        return reply
 
     async def get_snapshot(self) -> dict[str, Any]:
-        now = datetime.now()
         cpu, mem, disk = await asyncio.gather(
             asyncio.to_thread(_read_cpu_percent_sync),
             asyncio.to_thread(_read_mem_percent_sync),
             asyncio.to_thread(_read_disk_percent_sync),
         )
-
-        query_city = os.getenv("WEATHER_CITY", "").strip()
-        ascii_label = CN_CITY_MAP.get(query_city.rstrip("市"), query_city.upper())
-        if not ascii_label.isascii():
-            ascii_label = "LOCAL"
-        if not query_city:
-            self._cached_city = ""
-            self._cached_weather = {
-                "city": "",
-                "temp": "--",
-                "range": "",
-                "cond": "SET WEATHER CITY",
-                "icon": "unknown",
-            }
-        else:
-            if query_city != self._cached_city:
-                self._cached_city = query_city
-                self._weather_ts = 0.0
-                self._cached_weather = {
-                    "city": ascii_label or "LOCAL",
-                    "temp": "--",
-                    "range": "",
-                    "cond": "LOADING...",
-                    "icon": "partly",
-                }
-            now_mono = time.monotonic()
-            if not self._fetching_weather and (
-                self._weather_ts == 0.0 or now_mono - self._weather_ts >= self.weather_ttl
-            ):
-                self._weather_ts = now_mono
-                asyncio.create_task(self._refresh_weather(query_city, ascii_label))
-
+        self._ensure_weather()
+        now = self.local_now()
+        weather = self._cached_weather
+        date = now.date().isoformat()
         return {
             "type": "dashboard",
             "time": now.strftime("%H:%M"),
-            "date": now.strftime("%Y-%m-%d"),
+            "date": date,
             "weekday": WEEKDAYS_EN[now.weekday()],
-            "city": self._cached_weather["city"],
-            "temp": self._cached_weather["temp"],
-            "range": self._cached_weather["range"],
-            "cond": self._cached_weather["cond"],
-            "icon": self._cached_weather["icon"],
+            "city": weather["city"],
+            "temp": weather["temp"],
+            "range": weather["range"] if weather["date"] == date else "",
+            "cond": weather["cond"],
+            "icon": weather["icon"],
             "cpu": cpu,
             "mem": mem,
             "disk": disk,

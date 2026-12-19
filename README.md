@@ -36,6 +36,12 @@ sudo docker compose -f server/compose.cloud.yml logs --tail=80 relay
 
 如果机器人此前用同一个 OTA 公钥装过客户端，构建和发布时使用大于该设备现有版本的整数。保管本机签名私钥，后续升级依赖它。机器人通过配置中的证书公钥指纹核验服务器身份。
 
+## 当地时钟和天气
+
+说“把位置改成上海”或“把城市设为伦敦”，让机器人记住所选城市。遇到同名城市，可以说“把位置改成波特兰，俄勒冈州”。常见城市支持中文名，也可使用英文名。然后说“现在几点”“今天天气怎么样”或“播报当地时间和天气”。待机时钟也会切换到所选城市的时区，夏令时按该时区处理。
+
+城市保存在服务器 `server/runtime/data/location.json`，重启后沿用。首次设置前使用 `WEATHER_CITY` 和 `WEATHER_TIMEZONE` 的初始配置。语音设置只保存城市和对应时区，不按公网 IP 变更位置。天气数据共享 30 分钟缓存。地名与时区通过 [Open-Meteo Geocoding](https://open-meteo.com/en/docs/geocoding-api) 查询，地点数据来自 [GeoNames](https://www.geonames.org/)，天气来自 [wttr.in](https://github.com/chubin/wttr.in)。
+
 ## OTA 发布
 
 在本机的 `.local/deploy.env` 填写 `GS705B_SSH_TARGET` 和 `GS705B_REMOTE_DIR`。远端目录应是包含 `compose.cloud.yml` 的服务器组件目录，SSH 用户须能写入其 `runtime/releases/`。运行：

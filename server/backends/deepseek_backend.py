@@ -12,6 +12,7 @@ import httpx
 
 from audio_utils import mp3_bytes_to_pcm16_chunks, pcm16_to_wav_bytes
 from config import Config
+from dashboard import DashboardProvider
 from memory import MemoryStore
 from .base import SendAudioFn, SendStateFn, VoiceBackend
 from .deepseek_search import lookup_tools, verified_summary
@@ -40,8 +41,9 @@ _SEARCH_PROMPT = (
 class DeepSeekVoiceBackend(VoiceBackend):
     """SiliconFlow recognition, DeepSeek dialogue, and Edge TTS playback."""
 
-    def __init__(self, cfg: Config):
+    def __init__(self, cfg: Config, dashboard: DashboardProvider):
         self.cfg = cfg
+        self.dashboard = dashboard
         self.memory = MemoryStore()
         self.history_turns = min(4, cfg.max_history_turns)
         self.history: list[dict[str, str]] = self.memory.load_history(self.history_turns)
@@ -164,15 +166,18 @@ class DeepSeekVoiceBackend(VoiceBackend):
                     await send_audio(pcm)
 
             answer = await search
-            mp3 = await self._synthesize_sentence_mp3(answer)
-            await send_state("speaking", answer)
-            if mp3:
-                async for pcm in mp3_bytes_to_pcm16_chunks(mp3, sample_rate=16000):
-                    await send_audio(pcm)
+            await self._speak_reply(answer, send_state, send_audio)
         finally:
             if not search.done():
                 search.cancel()
                 await asyncio.gather(search, return_exceptions=True)
+
+    async def _speak_reply(self, answer: str, send_state: SendStateFn, send_audio: SendAudioFn) -> None:
+        mp3 = await self._synthesize_sentence_mp3(answer)
+        await send_state("speaking", answer)
+        if mp3:
+            async for pcm in mp3_bytes_to_pcm16_chunks(mp3, sample_rate=16000):
+                await send_audio(pcm)
 
     async def aclose(self) -> None:
         await self._asr_client.aclose()
@@ -206,6 +211,10 @@ class DeepSeekVoiceBackend(VoiceBackend):
         logger.info("ASR: %s", user_text)
         if not user_text:
             await send_state("listening", "")
+            return
+
+        if (reply := await self.dashboard.local_reply(user_text)) is not None:
+            await self._speak_reply(reply, send_state, send_audio)
             return
 
         tools = lookup_tools(user_text)

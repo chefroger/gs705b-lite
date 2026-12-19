@@ -60,7 +60,7 @@ class RobotSession:
         self.ws = ws
         self.limits = limits
         self.cfg = cfg
-        self.backend = create_backend(cfg)
+        self.backend = create_backend(cfg, dashboard)
         self.vad = EnergyVAD(
             sample_rate=16000,
             energy_threshold=cfg.vad_energy_threshold,
@@ -186,6 +186,7 @@ class RobotSession:
 
     async def _run_turn(self, utterance_pcm: bytes) -> None:
         remaining = 30 * 32000
+        initial_location = self.dashboard.location.current
 
         async def send_limited_audio(chunk: bytes) -> None:
             nonlocal remaining
@@ -201,6 +202,8 @@ class RobotSession:
                     utterance_pcm[:15 * 32000], self.send_state, send_limited_audio
                 )
             await self.send_json({"type": "audio_end"})
+            if self.dashboard.location.current != initial_location:
+                await self.send_dashboard_once()
         except VoicePlaybackLimit:
             await self.send_json({"type": "audio_end"})
         except asyncio.CancelledError:
