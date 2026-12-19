@@ -1,0 +1,689 @@
+package main
+
+import (
+	"encoding/json"
+	"flag"
+	"fmt"
+	"math"
+	"os"
+	"os/exec"
+	"os/signal"
+	"strconv"
+	"sync"
+	"syscall"
+	"time"
+)
+
+type ServerMsg struct {
+	Type         string `json:"type"`
+	State        string `json:"state"`
+	Text         string `json:"text"`
+	Time         string `json:"time"`
+	Date         string `json:"date"`
+	Weekday      string `json:"weekday"`
+	City         string `json:"city"`
+	Temp         string `json:"temp"`
+	Range        string `json:"range"`
+	Cond         string `json:"cond"`
+	Icon         string `json:"icon"`
+	CPU          int    `json:"cpu"`
+	Mem          int    `json:"mem"`
+	Disk         int    `json:"disk"`
+	Usage        string `json:"usage"`
+	VocabEnabled bool   `json:"vocab_enabled"`
+}
+
+type App struct {
+	serverURL string
+	cloud     *CloudConfig
+
+	mu              sync.Mutex
+	ws              *WSConn
+	connected       bool
+	mode            string // "disconnected", "select", "idle", "listening", "thinking", "speaking", "game"
+	selectedBackend string // Empty until the user selects a backend in the full build.
+	vocabAvailable  bool
+	audioLevel      float64
+	volume          int // 0..40 (hardware DAC PA Volume)
+	lastActive      time.Time
+	playCancel      uint64
+	dashboard       DashboardInfo
+
+	playCh    chan playChunk
+	captureCh chan []byte
+	inputCh   chan InputEvent
+	frameCh   chan []byte
+}
+
+type playChunk struct {
+	gen  uint64
+	data []byte // 16kHz S16_LE mono; nil means audio_end marker
+}
+
+func NewApp(serverURL string) *App {
+	return &App{
+		serverURL:  serverURL,
+		mode:       "disconnected",
+		volume:     28, // 70% comfortable default
+		lastActive: time.Now(),
+		playCh:     make(chan playChunk, 1024),
+		captureCh:  make(chan []byte, 32),
+		inputCh:    make(chan InputEvent, 8),
+		frameCh:    make(chan []byte, 2),
+	}
+}
+
+func (a *App) getUIState() UIState {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return UIState{
+		Mode:      a.mode,
+		Backend:   a.selectedBackend,
+		Connected: a.connected,
+		Level:     a.audioLevel,
+		VolumePct: a.volume * 100 / 40,
+		Dashboard: a.dashboard,
+	}
+}
+
+func (a *App) adjustVolume(delta int) {
+	a.mu.Lock()
+	v := a.volume + delta
+	if v < 0 {
+		v = 0
+	}
+	if v > 40 {
+		v = 40
+	}
+	a.volume = v
+	a.mu.Unlock()
+	fmt.Printf("[VOL] DAC PA Volume -> %d/40 (%d%%)\n", v, v*100/40)
+	_ = exec.Command("tinymix", "15", strconv.Itoa(v)).Run()
+}
+
+func (a *App) setMode(mode string) {
+	a.mu.Lock()
+	a.mode = mode
+	a.lastActive = time.Now()
+	if mode == "idle" || mode == "thinking" || mode == "disconnected" {
+		a.audioLevel = 0
+	}
+	a.mu.Unlock()
+}
+
+func (a *App) sendJSON(v any) {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return
+	}
+	a.mu.Lock()
+	ws := a.ws
+	a.mu.Unlock()
+	if ws != nil {
+		_ = ws.WriteText(string(b))
+	}
+}
+
+func (a *App) clearPlaybackQueue() {
+	a.mu.Lock()
+	a.playCancel++
+	a.mu.Unlock()
+	for {
+		select {
+		case <-a.playCh:
+		default:
+			return
+		}
+	}
+}
+
+func (a *App) runPlaybackLoop(pcmOut *ALSAPCM) {
+	// Pre-buffer ~600ms (19200 bytes of 16kHz S16LE mono) at the start of each speaking
+	// turn to absorb overseas WAN/TLS jitter and prevent ALSA buffer underruns.
+	const prebufferTarget = 19200
+
+	var prebuf [][]byte
+	prebufBytes := 0
+	var prebufGen uint64
+	playingTurn := false
+
+	playPCM := func(data []byte, gen uint64) bool {
+		s32, meanSq := ConvertS16Mono16kToS32Stereo48k(data)
+		rms := math.Sqrt(meanSq) * 3.0
+		if rms > 1.0 {
+			rms = 1.0
+		}
+		a.mu.Lock()
+		if gen != a.playCancel {
+			a.mu.Unlock()
+			_ = pcmOut.Drop()
+			_ = pcmOut.Prepare()
+			return false
+		}
+		a.audioLevel = rms
+		a.mu.Unlock()
+
+		// Write in period-sized slices so interrupts take effect immediately (<20ms)
+		framesPerSlice := 768
+		bytesPerSlice := framesPerSlice * 8
+		for off := 0; off < len(s32); off += bytesPerSlice {
+			a.mu.Lock()
+			cancelled := gen != a.playCancel
+			a.mu.Unlock()
+			if cancelled {
+				_ = pcmOut.Drop()
+				_ = pcmOut.Prepare()
+				return false
+			}
+			end := off + bytesPerSlice
+			if end > len(s32) {
+				end = len(s32)
+			}
+			frames := uint32((end - off) / 8)
+			if frames > 0 {
+				_, _ = pcmOut.WriteFrames(s32[off:end], frames)
+			}
+		}
+		return true
+	}
+
+	flushPrebuf := func(gen uint64) bool {
+		for _, b := range prebuf {
+			if !playPCM(b, gen) {
+				prebuf = nil
+				prebufBytes = 0
+				playingTurn = false
+				return false
+			}
+		}
+		prebuf = nil
+		prebufBytes = 0
+		playingTurn = true
+		return true
+	}
+
+	for chunk := range a.playCh {
+		a.mu.Lock()
+		curGen := a.playCancel
+		a.mu.Unlock()
+		if chunk.gen != curGen {
+			if prebufGen != curGen {
+				prebuf = nil
+				prebufBytes = 0
+				playingTurn = false
+			}
+			continue
+		}
+		if chunk.gen != prebufGen {
+			prebuf = nil
+			prebufBytes = 0
+			prebufGen = chunk.gen
+			playingTurn = false
+		}
+
+		if chunk.data == nil {
+			// End of TTS stream: flush any short pre-buffered audio before draining
+			if !playingTurn && len(prebuf) > 0 {
+				flushPrebuf(chunk.gen)
+			}
+			playingTurn = false
+			prebuf = nil
+			prebufBytes = 0
+
+			_ = pcmOut.Drain()
+			_ = pcmOut.Prepare()
+			a.mu.Lock()
+			stillValid := (chunk.gen == a.playCancel) && (a.mode == "speaking")
+			a.audioLevel = 0
+			a.mu.Unlock()
+			if stillValid {
+				a.sendJSON(map[string]string{"type": "playback_done"})
+			}
+			continue
+		}
+
+		if !playingTurn {
+			a.mu.Lock()
+			inGame := a.mode == "game"
+			a.mu.Unlock()
+			target := prebufferTarget
+			if inGame {
+				target = 1600 // ~50ms low-latency audio buffer during game streaming
+			}
+			prebuf = append(prebuf, chunk.data)
+			prebufBytes += len(chunk.data)
+			if prebufBytes < target {
+				continue
+			}
+			flushPrebuf(chunk.gen)
+			continue
+		}
+
+		if !playPCM(chunk.data, chunk.gen) {
+			playingTurn = false
+		}
+	}
+}
+
+func (a *App) runCaptureLoop(pcmIn *ALSAPCM) {
+	const frames = 320       // 20ms at 16kHz
+	const batchTarget = 3200 // 100ms at 16kHz S16LE mono (10 WS/TLS frames/sec instead of 50)
+	raw := make([]byte, frames*8)
+	mono := make([]byte, frames*2)
+	batch := make([]byte, 0, batchTarget)
+
+	for {
+		n, err := pcmIn.ReadFrames(raw, frames)
+		if err != nil || n <= 0 {
+			time.Sleep(20 * time.Millisecond)
+			continue
+		}
+
+		a.mu.Lock()
+		listening := a.connected && a.mode == "listening"
+		a.mu.Unlock()
+
+		if !listening {
+			batch = batch[:0]
+			continue
+		}
+
+		meanSq := ConvertS32StereoToS16Mono(raw, n, mono)
+		rms := math.Sqrt(meanSq) * 4.0
+		if rms > 1.0 {
+			rms = 1.0
+		}
+		a.mu.Lock()
+		if a.mode == "listening" {
+			a.audioLevel = rms
+		}
+		a.mu.Unlock()
+
+		batch = append(batch, mono[:n*2]...)
+		if len(batch) >= batchTarget {
+			pkt := make([]byte, len(batch))
+			copy(pkt, batch)
+			batch = batch[:0]
+			select {
+			case a.captureCh <- pkt:
+			default:
+				// Drop oldest packet if WAN uplink is momentarily congested so ALSA never stalls
+				select {
+				case <-a.captureCh:
+				default:
+				}
+				select {
+				case a.captureCh <- pkt:
+				default:
+				}
+			}
+		}
+	}
+}
+
+func (a *App) runUplinkLoop() {
+	for pkt := range a.captureCh {
+		a.mu.Lock()
+		listening := a.connected && a.mode == "listening"
+		ws := a.ws
+		a.mu.Unlock()
+		if !listening || ws == nil {
+			continue
+		}
+		if err := ws.WriteBinary(pkt); err != nil {
+			time.Sleep(50 * time.Millisecond)
+		}
+	}
+}
+
+func (a *App) runInputHandler(pcmOut *ALSAPCM) {
+	for ev := range a.inputCh {
+		fmt.Printf("[INPUT] %s (x=%d y=%d)\n", ev.Source, ev.X, ev.Y)
+
+		if ev.Source == "vol_up" {
+			a.adjustVolume(4)
+			continue
+		}
+		if ev.Source == "vol_down" {
+			a.adjustVolume(-4)
+			continue
+		}
+
+		a.mu.Lock()
+		connected := a.connected
+		mode := a.mode
+		vocabAvailable := a.vocabAvailable
+		a.mu.Unlock()
+		if !connected {
+			continue
+		}
+
+		if ev.Source == "power" && a.cloud != nil {
+			ev.Source = "touch"
+		}
+		// Circle button opens the vocabulary trainer.
+		if ev.Source == "home" {
+			if mode != "game" && (a.cloud == nil || vocabAvailable) {
+				fmt.Println("[GAME] Circle/HOME pressed -> entering Game Mode")
+				a.clearPlaybackQueue()
+				_ = pcmOut.Drop()
+				_ = pcmOut.Prepare()
+				a.setMode("game")
+				a.sendJSON(map[string]string{"type": "start_game"})
+			}
+			continue
+		}
+
+		// Left-triangle button (RECORD/KEY_A) -> exit Game Mode back to AI voice assistant
+		if ev.Source == "record" {
+			if mode == "game" {
+				fmt.Println("[GAME] Left-triangle pressed -> exiting Game Mode")
+				a.clearPlaybackQueue()
+				_ = pcmOut.Drop()
+				_ = pcmOut.Prepare()
+				a.setMode("idle")
+				a.sendJSON(map[string]string{"type": "stop_game"})
+			} else {
+				a.clearPlaybackQueue()
+				_ = pcmOut.Drop()
+				_ = pcmOut.Prepare()
+				a.setMode("idle")
+				a.sendJSON(map[string]string{"type": "stop_listening"})
+			}
+			continue
+		}
+
+		// In Game Mode, forward screen touches directly to server Chromium
+		if mode == "game" {
+			if ev.Source == "touch" {
+				a.sendJSON(map[string]any{
+					"type": "game_touch",
+					"x":    ev.X,
+					"y":    ev.Y,
+				})
+			}
+			continue
+		}
+
+		switch mode {
+		case "idle":
+			a.setMode("listening")
+			a.sendJSON(map[string]string{"type": "start_listening"})
+		case "speaking", "thinking":
+			// Instant interrupt!
+			a.clearPlaybackQueue()
+			_ = pcmOut.Drop()
+			_ = pcmOut.Prepare()
+			a.setMode("listening")
+			a.sendJSON(map[string]string{"type": "interrupt"})
+		case "listening":
+			// Tap again while listening -> return to idle
+			a.setMode("idle")
+			a.sendJSON(map[string]string{"type": "stop_listening"})
+		}
+	}
+}
+
+func (a *App) runIdleTimeoutLoop() {
+	ticker := time.NewTicker(5 * time.Second)
+	defer ticker.Stop()
+	for range ticker.C {
+		a.mu.Lock()
+		shouldSleep := a.connected && a.mode == "listening" && time.Since(a.lastActive) > 90*time.Second
+		a.mu.Unlock()
+		if shouldSleep {
+			fmt.Println("[IDLE] Listening timeout -> returning to idle")
+			a.setMode("idle")
+			a.sendJSON(map[string]string{"type": "stop_listening"})
+		}
+	}
+}
+
+func (a *App) runWSLoop(pcmOut *ALSAPCM) {
+	for {
+		targetURL := a.serverURL
+		localIP, _ := GetLocalIPv4AndBroadcast()
+		fmt.Printf("[WS] Connecting to %s ...\n", targetURL)
+		ws, err := DialWS(targetURL, 5*time.Second, a.cloud)
+		if err != nil {
+			fmt.Printf("[WS] Connect failed: %v\n", err)
+			a.mu.Lock()
+			a.connected = false
+			a.ws = nil
+			a.mode = "disconnected"
+			a.mu.Unlock()
+			time.Sleep(2 * time.Second)
+			continue
+		}
+
+		fmt.Println("[WS] Connected!")
+		a.mu.Lock()
+		a.ws = ws
+		a.connected = true
+		a.vocabAvailable = false
+		a.mode = "idle"
+		a.mu.Unlock()
+
+		a.sendJSON(map[string]string{"type": "hello", "device": "gs705b", "ip": localIP})
+
+		for {
+			op, payload, err := ws.ReadMessage()
+			if err != nil {
+				fmt.Printf("[WS] Disconnected: %v\n", err)
+				break
+			}
+			if op == wsOpBinary {
+				// Video frame magic header: "GIMG" + JPEG bytes
+				if len(payload) > 6 && payload[0] == 'G' && payload[1] == 'I' && payload[2] == 'M' && payload[3] == 'G' {
+					jpg := make([]byte, len(payload)-4)
+					copy(jpg, payload[4:])
+					select {
+					case a.frameCh <- jpg:
+					default:
+						select {
+						case <-a.frameCh:
+						default:
+						}
+						select {
+						case a.frameCh <- jpg:
+						default:
+						}
+					}
+					continue
+				}
+				a.mu.Lock()
+				gen := a.playCancel
+				a.lastActive = time.Now()
+				a.mu.Unlock()
+				a.playCh <- playChunk{gen: gen, data: payload}
+				continue
+			}
+			if op == wsOpText {
+				var msg ServerMsg
+				if err := json.Unmarshal(payload, &msg); err != nil {
+					continue
+				}
+				switch msg.Type {
+				case "state":
+					fmt.Printf("[STATE] %s %s\n", msg.State, msg.Text)
+					a.mu.Lock()
+					leavingGame := a.mode == "game" && msg.State != "game"
+					a.mu.Unlock()
+					if leavingGame {
+						a.clearPlaybackQueue()
+						_ = pcmOut.Drop()
+						_ = pcmOut.Prepare()
+					}
+					a.setMode(msg.State)
+				case "dashboard":
+					a.mu.Lock()
+					a.vocabAvailable = msg.VocabEnabled
+					a.dashboard = DashboardInfo{
+						Ready:   true,
+						Time:    msg.Time,
+						Date:    msg.Date,
+						Weekday: msg.Weekday,
+						City:    msg.City,
+						Temp:    msg.Temp,
+						Range:   msg.Range,
+						Cond:    msg.Cond,
+						Icon:    msg.Icon,
+						CPU:     msg.CPU,
+						Mem:     msg.Mem,
+						Disk:    msg.Disk,
+						Usage:   msg.Usage,
+					}
+					a.mu.Unlock()
+				case "audio_end":
+					a.mu.Lock()
+					gen := a.playCancel
+					a.mu.Unlock()
+					a.playCh <- playChunk{gen: gen, data: nil}
+				}
+			}
+		}
+
+		a.clearPlaybackQueue()
+		_ = pcmOut.Drop()
+		_ = pcmOut.Prepare()
+		_ = ws.Close()
+		a.mu.Lock()
+		a.ws = nil
+		a.connected = false
+		a.mode = "disconnected"
+		a.mu.Unlock()
+		time.Sleep(2 * time.Second)
+	}
+}
+
+func startWatchdogFeeder() {
+	f, err := os.OpenFile("/dev/watchdog", os.O_WRONLY, 0)
+	if err != nil {
+		fmt.Printf("[WDT] Unable to open /dev/watchdog: %v\n", err)
+		return
+	}
+	fmt.Println("[WDT] Hardware watchdog feeder active (10s interval)")
+	go func() {
+		defer f.Close()
+		ticker := time.NewTicker(10 * time.Second)
+		defer ticker.Stop()
+		for {
+			_, _ = f.Write([]byte("1"))
+			<-ticker.C
+		}
+	}()
+}
+
+func initAudioMixer() {
+	cmds := [][]string{
+		{"tinymix", "28", "i2s"},
+		{"tinymix", "35", "1"},
+		{"tinymix", "15", "28"},
+		{"tinymix", "18", "1"},
+		{"tinymix", "19", "1"},
+	}
+	for _, args := range cmds {
+		_ = exec.Command(args[0], args[1:]...).Run()
+	}
+}
+
+func runBatterySafetyLoop() {
+	ticker := time.NewTicker(30 * time.Second)
+	defer ticker.Stop()
+	lowCount := 0
+	for range ticker.C {
+		pct, charging := ReadBatteryInfo()
+		if !charging && pct > 0 && pct <= 5 {
+			lowCount++
+			fmt.Printf("[PWR] Low battery warning: %d%% (%d/2)\n", pct, lowCount)
+			if lowCount >= 2 {
+				fmt.Println("[PWR] Battery critically low -> safe poweroff")
+				_ = exec.Command("sync").Run()
+				_ = exec.Command("poweroff").Run()
+				return
+			}
+		} else {
+			lowCount = 0
+		}
+	}
+}
+
+func main() {
+	serverURL := flag.String("server", "", "override the provisioned WebSocket relay URL")
+	configPath := flag.String("cloud-config", "/var/upgrade/gs705b-cloud.json", "robot cloud provisioning JSON file")
+	version := flag.Bool("version", false, "print the OTA release number")
+	otaOnly := flag.Bool("check-update", false, "check and stage an OTA release without opening robot hardware")
+	flag.Parse()
+
+	if *version {
+		fmt.Println(buildVersion)
+		return
+	}
+	var cloud *CloudConfig
+	executable, err := os.Executable()
+	if err == nil {
+		cloud, err = loadCloudConfig(*configPath, *serverURL)
+	}
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Cloud provisioning required or invalid: %v\n", err)
+		os.Exit(1)
+	}
+	*serverURL = cloud.ServerURL
+	if *otaOnly {
+		staged, err := checkUpdate(*serverURL, executable, cloud)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		fmt.Printf("OTA staged: %t\n", staged)
+		return
+	}
+
+	signal.Ignore(syscall.SIGHUP)
+	fmt.Printf("GS705B AI Client starting (server=%s)\n", *serverURL)
+	startWatchdogFeeder()
+	wakeBacklight()
+	initAudioMixer()
+	go runBatterySafetyLoop()
+
+	pcmOut, err := OpenALSAPCM("/dev/snd/pcmC0D0p", false, 48000, 2, 768, 7680)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Failed to open playback ALSA: %v\n", err)
+		os.Exit(1)
+	}
+	defer pcmOut.Close()
+
+	pcmIn, err := OpenALSAPCM("/dev/snd/pcmC0D0c", true, 16000, 2, 256, 2560)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Failed to open capture ALSA: %v\n", err)
+		os.Exit(1)
+	}
+	defer pcmIn.Close()
+
+	app := NewApp(*serverURL)
+	app.cloud = cloud
+	if cloud != nil {
+		app.selectedBackend = "deepseek"
+		go runOTA(*serverURL, executable, cloud)
+	}
+
+	go RunUILoop(app.getUIState, app.frameCh)
+	StartInputListeners(app.inputCh)
+	go app.runPlaybackLoop(pcmOut)
+	go app.runCaptureLoop(pcmIn)
+	go app.runUplinkLoop()
+	go app.runInputHandler(pcmOut)
+	go app.runIdleTimeoutLoop()
+	go app.runWSLoop(pcmOut)
+
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	if trial := os.Getenv("GS705B_OTA_TRIAL"); trial != "" {
+		if err := os.Remove(trial); err != nil {
+			fmt.Fprintf(os.Stderr, "Cannot confirm OTA boot: %v\n", err)
+			os.Exit(1)
+		}
+	}
+	<-sigCh
+	fmt.Println("Shutting down...")
+}

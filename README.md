@@ -1,0 +1,53 @@
+# GS705B Lite
+
+智伴 1X（GS705B）的云端语音中转与 ARMv7 机器人客户端。机器人通过加密 WebSocket 连到自己的服务器。语音链路使用硅基流动识别、DeepSeek 对话和 Edge TTS 播报。新闻与资料查询会先播放等待提示，然后通过 DeepSeek 内置工具交叉校验来源。待机显示时钟与天气，背单词可选启用。客户端支持签名 OTA 和启动失败回退。
+
+## 准备服务器
+
+准备 Linux、Docker Engine、Docker Compose v2、OpenSSL 和 Python 3。安全组放行配置的入站 TCP 端口（默认 `8765`）。语音与 OTA 共用该端口。服务器需要通过出站 HTTPS 访问语音、天气与搜索服务。
+
+在服务器的项目根目录执行：
+
+```bash
+install -d -m 700 .local
+install -m 600 config/deploy.env.example .local/deploy.env
+install -m 600 config/relay.env.example .local/relay.env
+```
+
+编辑 `.local/deploy.env` 中的公网地址和端口，在 `.local/relay.env` 填写两个 API 密钥，并按需设置 `WEATHER_CITY`。填写后启动：
+
+```bash
+sudo ./scripts/setup-server.sh
+sudo docker compose -f server/compose.cloud.yml ps
+sudo docker compose -f server/compose.cloud.yml logs --tail=80 relay
+```
+
+脚本会生成 TLS 证书、配对令牌和 `server/runtime/robot.json`。重复执行会沿用已有证书和令牌。变更公网地址时需要用现有 TLS 私钥重新签发匹配新地址的证书，重新生成配对配置后更新机器人。服务器的会话、词汇进度和额度数据库位于 `server/runtime/data/`。
+
+## 配对并安装机器人
+
+1. 在本机克隆本仓库，创建权限为 `700` 的 `.local/`。通过已验证的 SSH 将服务器生成的 `server/runtime/robot.json` 保存为本机 `.local/robot.json`，并设为 `600`。
+2. 安装 Go 1.21+ 和 ADB。运行 `./client/build-cloud.sh 1` 构建 Linux ARMv7 客户端。首次构建会在本机生成 `.local/signing.seed`。
+3. 用 USB 连接机器人，确认 `adb devices` 显示设备，然后运行 `./client/install-cloud.command`。脚本会备份当前设备文件。重启机器人后，点屏幕开始对话。
+
+如果机器人此前用同一个 OTA 公钥装过客户端，构建和发布时使用大于该设备现有版本的整数。保管本机签名私钥，后续升级依赖它。机器人通过配置中的证书公钥指纹核验服务器身份。
+
+## OTA 发布
+
+在本机的 `.local/deploy.env` 填写 `GS705B_SSH_TARGET` 和 `GS705B_REMOTE_DIR`。远端目录应是包含 `compose.cloud.yml` 的服务器组件目录，SSH 用户须能写入其 `runtime/releases/`。运行：
+
+```bash
+./client/publish-ota.sh 2
+```
+
+发布脚本先上传并校验二进制，再切换签名清单。机器人开机后及每小时检查更新，下载后在下次重启时应用。若新版启动时未完成音频初始化，启动脚本会恢复上一版。
+
+## 背单词与成本
+
+按需将有授权的 `vocab_db.json` 放入服务器的 `server/runtime/vocab/`，语音资源放在该目录的 `liuxiaoyan_web/docs/speech/`，然后在 `.local/relay.env` 设置 `GS705B_CLOUD_VOCAB=1` 并重新运行部署脚本。词库 JSON 需要 `books`（`id`、`name`、`count`）和按词库 ID 索引的 `packs`。每个词条至少包含 `w`（词语）与 `m`（释义），可选 `p`（音标）和 `s`（本地 OGG 文件名去掉扩展名）。默认词库 ID 为 `gk`，每个词库至少四项。启用后按圆圈键开始，按左三角键退出。
+
+默认额度为每天 60 轮、每月 900 轮语音。OTA 为每天 32 MiB、每月 256 MiB。背单词为每天 20 MiB、每月 576 MiB。额度通过 `.local/relay.env` 调整，修改后重新运行部署脚本。额度限制应用开销，云主机时长与网络账单请在云控制台核对。
+
+## 配置与隐私
+
+仓库里的 `config/` 只提供参数模板。实际地址、密钥、配对文件、签名私钥和设备备份在本地 `.local/`，服务器运行文件在 `server/runtime/`。Git 忽略这两个目录。备份上述目录时限制访问权限。公开仓库中的客户端必须由使用者构建和配对。

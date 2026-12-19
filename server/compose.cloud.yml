@@ -1,0 +1,62 @@
+services:
+  relay:
+    image: ${GS705B_IMAGE:-gs705b-lite:local}
+    build:
+      context: .
+      dockerfile: Dockerfile.cloud
+      args:
+        APT_MIRROR: ${GS705B_APT_MIRROR:-deb.debian.org}
+        PIP_INDEX_URL: ${GS705B_PIP_INDEX_URL:-https://pypi.org/simple/}
+    restart: unless-stopped
+    init: true
+    read_only: true
+    cpus: 1.0
+    mem_limit: 384m
+    pids_limit: 128
+    logging:
+      driver: json-file
+      options:
+        max-size: 5m
+        max-file: "2"
+    tmpfs:
+      - /tmp:size=32m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "${GS705B_BIND_ADDRESS:-0.0.0.0}:${GS705B_PUBLIC_PORT:-8765}:8765/tcp"
+    environment:
+      BACKEND: deepseek
+      ASR_PROVIDER: siliconflow
+      GS705B_CLOUD_LITE: "1"
+      GS705B_VOCAB_ASSET_DIR: /app/vocab
+      GS705B_TLS_CERT: /run/gs705b/tls/cert.pem
+      GS705B_TLS_KEY: /run/gs705b/tls/key.pem
+      GS705B_RELEASE_DIR: /releases
+    volumes:
+      - ./runtime/relay.env:/app/.env:ro
+      - ./runtime/tls:/run/gs705b/tls:ro
+      - ./runtime/data:/app/data
+      - ./runtime/vocab:/app/vocab:ro
+      - ./runtime/releases:/releases:ro
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - |
+          import os, ssl, urllib.request
+          from dotenv import load_dotenv
+          load_dotenv("/app/.env")
+          tls = ssl.create_default_context(cafile=os.environ["GS705B_TLS_CERT"])
+          tls.check_hostname = False
+          request = urllib.request.Request(
+              "https://127.0.0.1:8765/healthz",
+              headers={"Authorization": "Bearer " + os.environ["GS705B_ROBOT_TOKEN"]},
+          )
+          with urllib.request.urlopen(request, context=tls, timeout=3) as response:
+              assert response.read() == b"ok\n"
+      interval: 30s
+      timeout: 5s
+      retries: 3

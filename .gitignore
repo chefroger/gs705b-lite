@@ -1,0 +1,16 @@
+/.local/
+/server/runtime/
+/server/data/
+/server/models/
+/client/gs705b-ai-cloud
+/client/.gs705b-ai-cloud.*
+.env
+.env.*
+*.pem
+*.key
+*.seed
+robot.json
+__pycache__/
+*.py[cod]
+.venv/
+.DS_Store

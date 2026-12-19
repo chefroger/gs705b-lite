@@ -1,0 +1,6 @@
+*
+!Dockerfile.cloud
+!requirements.txt
+!*.py
+!backends/
+!backends/*.py

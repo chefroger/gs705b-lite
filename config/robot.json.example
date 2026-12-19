@@ -1,0 +1,5 @@
+{
+  "server_url": "wss://relay.example.com:8765/",
+  "token": "",
+  "tls_spki_sha256": ""
+}
