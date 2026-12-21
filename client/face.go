@@ -52,14 +52,6 @@ func (fb *Framebuffer) drawRobotFace(st UIState, t float64) {
 		pose = blendPose(expressionPose(st.PreviousExpression, st.PreviousExpressionAge, st.Level), pose, taper(age, .23))
 	}
 	bob := int(2*math.Sin(t*2) + pose.bob)
-	fb.drawEllipse(400, 378, 166, 12, 0x111c2d, 0x0b1020, false)
-	fb.drawEllipse(400, 231+bob, 239, 146, 0xe3eaf1, 0x8297b2, false)
-	fb.drawEllipse(400, 226+bob, 231, 139, 0xf9fcff, 0xd0dce9, false)
-	fb.FillRoundRect(199, 134+bob, 402, 192, 93, 0xa8b9cf)
-	fb.FillRoundRect(207, 140+bob, 386, 177, 87, 0x070c17)
-	fb.FillRoundRect(226, 151+bob, 348, 154, 75, 0x111d30)
-	fb.FillRoundRect(234, 160+bob, 332, 145, 70, 0x080f1d)
-	fb.FillRoundRect(345, 153+bob, 110, 3, 1, 0x34435a)
 
 	if mood == neutral || mood == attentive || mood == curious || mood == affectionate {
 		if blink := math.Abs(math.Mod(t, 4.9) - 4.6); blink < .12 {
@@ -70,14 +62,19 @@ func (fb *Framebuffer) drawRobotFace(st UIState, t float64) {
 			pose.right.arch *= closure
 		}
 	}
-	x, y := int(pose.x), 229+bob+int(pose.y)
+	x, y := int(pose.x), 211+bob+int(pose.y)
 	dim := (!st.Connected && !st.Demo) || mood == sleeping
-	fb.drawExpressiveEye(321+x, y, pose.left, dim)
-	fb.drawExpressiveEye(479+x, y, pose.right, dim)
+	fb.drawExpressiveEye(296+x, y, pose.left, dim)
+	fb.drawExpressiveEye(504+x, y, pose.right, dim)
 }
 
 func (fb *Framebuffer) drawExpressiveEye(x, y int, eye eyePose, dim bool) {
-	glow, core, light := uint32(0x14365e), uint32(0x249fff), uint32(0x99efff)
+	const widthScale, heightScale = 2.0, 2.24
+	eye.width *= widthScale
+	eye.height *= heightScale
+	eye.arch *= heightScale
+	eye.tilt *= heightScale
+	glow, core, light := uint32(0x14365e), uint32(0x249fff), uint32(0x8de4ff)
 	if dim {
 		glow, core, light = 0x172746, 0x416385, 0x6995b1
 	}
@@ -88,20 +85,23 @@ func (fb *Framebuffer) drawExpressiveEye(x, y int, eye eyePose, dim bool) {
 		h := int((eye.height + 4) * w)
 		fb.FillRect(x+column, center-h, 1, 2*h+1, glow)
 	}
-	const bands = 6
-	var shades [bands]uint32
-	for band := range shades {
-		shades[band] = mixColor(light, core, band, bands-1)
+	var gradient [64]uint32
+	for i := range gradient {
+		gradient[i] = mixColor(light, core, i, len(gradient)-1)
 	}
+	extent := max(1, int(eye.height+math.Abs(eye.tilt)+math.Abs(eye.arch)))
 	for column := -int(eye.width); column <= int(eye.width); column++ {
 		u := float64(column) / eye.width
 		w := math.Sqrt(max(0, 1-u*u))
 		center := y + int(eye.tilt*u-eye.arch*(1-u*u))
 		h := int(eye.height * w)
-		height := 2*h + 1
-		for band, shade := range shades {
-			top, bottom := height*band/bands, height*(band+1)/bands
-			fb.FillRect(x+column, center-h+top, 1, bottom-top, shade)
+		px := x + column
+		if px < 0 || px >= fbW {
+			continue
+		}
+		for row := max(0, center-h); row <= min(fbH-1, center+h); row++ {
+			shade := (row - y + extent) * (len(gradient) - 1) / (2 * extent)
+			fb.buf[row*fbW+px] = gradient[max(0, min(len(gradient)-1, shade))]
 		}
 	}
 }
@@ -117,8 +117,6 @@ func (fb *Framebuffer) drawEye(x, y, rx, ry int, bright bool) {
 
 func (fb *Framebuffer) drawIdleControls(st UIState, t float64) {
 	fb.FillRoundRect(28, 404, 180, 52, 26, 0x142439)
-	fb.drawEllipse(84, 430, 43, 21, 0xf5faff, 0xb1c4d8, false)
-	fb.FillRoundRect(50, 415, 68, 28, 14, 0x0a1323)
 	eyeHeight := 7
 	if st.IdleResting || math.Mod(t, 5.1) > 4.9 {
 		eyeHeight = 2
